@@ -34,6 +34,7 @@ import tempfile
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
@@ -445,6 +446,9 @@ def _extract_retry_after(err_str: str) -> Optional[float]:
 
 
 LLM_CALL_TIMEOUT = int(os.getenv("LLM_CALL_TIMEOUT", "60"))
+# A game turn must not hold the only decision slot through two full retry chains.
+# Keep the configured per-call timeout, with extra time for a short recovery.
+_GAME_DECISION_DEADLINE = max(90.0, LLM_CALL_TIMEOUT + 30.0)
 _LLM_ADMISSION_TIMEOUT = 10.0
 _LLM_RESPONSE_LIMIT = 64 * 1024
 _LLM_JSON_DEPTH_LIMIT = 32
@@ -3814,7 +3818,6 @@ def get_session_history(sid: str) -> InMemoryChatMessageHistory:
             _operation_managers.pop(oldest_sid, None)
             _compacted_summaries.pop(oldest_sid, None)
             _last_good_responses.pop(oldest_sid, None)
-            _delivered_sessions.discard(oldest_sid)
             log.info("Evicted oldest session %s (cap=%d)", oldest_sid, MAX_SESSIONS)
         _session_histories[sid] = InMemoryChatMessageHistory()
         log.info("New session: %s", sid)
@@ -3912,6 +3915,68 @@ _side_operations = SideOperationLoop()
 _side_operation_task: asyncio.Task | None = None
 
 
+_PICKUP_ID = re.compile(r"[a-zA-Z0-9_-]{16,64}")
+_PICKUP_TTL = 75.0
+
+
+@dataclass
+class _CommandDelivery:
+    client_id: str | None
+    reported_at: float
+    ready_at: float | None = None
+    batch: dict | None = None
+
+
+_command_deliveries: dict[str, _CommandDelivery] = {}
+
+
+def _pickup_id(request: Request) -> str | None:
+    values = request.query_params.getlist("pickup_id")
+    return values[0] if len(values) == 1 and _PICKUP_ID.fullmatch(values[0]) else None
+
+
+def _observe_delivery(session_id: str, client_id: str | None, can_deliver: bool) -> _CommandDelivery | None:
+    """Update the destination from an authenticated full report. Caller holds _state_lock."""
+    if not can_deliver:
+        _command_deliveries.pop(session_id, None)
+        return None
+    now = time.monotonic()
+    # A duplicate ID cannot redirect another match's batch. Keep this match on full reports.
+    if client_id:
+        other = next((sid for sid, d in _command_deliveries.items()
+                      if sid != session_id and d.client_id == client_id), None)
+        if other is not None:
+            if now - _command_deliveries[other].reported_at <= _PICKUP_TTL:
+                client_id = None
+            else:
+                del _command_deliveries[other]
+    current = _command_deliveries.get(session_id)
+    if current and current.client_id == client_id and now - current.reported_at <= _PICKUP_TTL:
+        current.reported_at = now
+        return current
+    if current is None and len(_command_deliveries) >= MAX_SESSIONS:
+        oldest = min(_command_deliveries, key=lambda sid: _command_deliveries[sid].reported_at)
+        del _command_deliveries[oldest]
+    current = _CommandDelivery(client_id, now)
+    _command_deliveries[session_id] = current
+    return current
+
+
+def _take_ready_batch(delivery: _CommandDelivery, via: str) -> dict | None:
+    """Claim at most once across full reports and short polls. Caller holds _state_lock."""
+    if delivery.batch is None or delivery.ready_at is None:
+        return None
+    batch, ready_at = delivery.batch, delivery.ready_at
+    delivery.batch = None
+    now = time.monotonic()
+    if now - delivery.reported_at > _PICKUP_TTL or now - ready_at > _PICKUP_TTL:
+        delivery.ready_at = None
+        return None
+    log.info("Delivered %d ready commands via %s (ready_wait_ms=%d)",
+             len(batch["commands"]), via, round((now - ready_at) * 1000))
+    return batch
+
+
 def _assert_session_current(epoch: int) -> None:
     if _resetting or epoch != _session_epoch:
         raise asyncio.CancelledError("Session was reset")
@@ -3948,13 +4013,8 @@ def _get_llm_semaphore() -> asyncio.Semaphore:
 # subsequent requests wait for the same result instead of making a new call.
 _inflight_calls: dict[str, asyncio.Task] = {}
 
-# Last successful LLM response per session — used as fallback when LLM is unavailable.
+# Provider fallback cache only. The game can claim only finalized wire batches.
 _last_good_responses: dict[str, dict] = {}
-
-# Tracks sessions whose cached response has already been delivered to the game.
-# Prevents the same command batch from being executed multiple times when the
-# game polls faster than the LLM can produce fresh results.
-_delivered_sessions: set[str] = set()
 
 # Consecutive LLM failure count — used for circuit-breaker backoff.
 _consecutive_failures: int = 0
@@ -3973,34 +4033,37 @@ def empty_response(reason: str = "") -> dict:
 
 
 def _emergency_fallback_response(game_state: Optional[dict] = None) -> dict:
-    """Generate a context-aware fallback when the LLM is completely unavailable.
-
-    Instead of returning an empty command list that leaves AI troops idle,
-    this produces a sensible defensive posture so the game continues naturally.
-    """
+    """Give idle, living groups a local hold order without replacing active orders."""
     commands = []
-    narrative = ""
 
     if game_state:
-        # If we have AI groups, tell them to defend their current positions
-        ai_groups = game_state.get("ai_groups", [])
-        for group in ai_groups[:8]:  # cap to avoid huge batches
-            gid = group.get("group_id", group.get("id", ""))
-            if not gid:
+        # Some scenarios report infantry only in enemy_units/friendly_units.
+        groups = [*game_state.get("enemy_units", []), *game_state.get("friendly_units", []),
+                  *game_state.get("ai_groups", [])]
+        seen = set()
+        for group in groups:
+            gid = group.get("unit_id") or group.get("group_id") or group.get("id")
+            pos = group.get("position", [])
+            if (not isinstance(gid, str) or gid in seen or not _UNIT_ID_PATTERN.fullmatch(gid)
+                    or group.get("health_pct", 1.0) <= 0 or group.get("is_engaging")
+                    or group.get("current_order", "") not in ("", "idle")
+                    or not _is_valid_player_position(pos) or len(pos) != 3):
                 continue
-            pos = group.get("position", "0,0,0")
+            seen.add(gid)
             commands.append({
                 "command_type": "defend",
-                "unit_id": str(gid),
-                "target_position": str(pos),
-                "parameters": "alert_level=high",
+                "unit_id": gid,
+                "target_position": ",".join(str(v) for v in pos),
+                "parameters": "",
                 "narrative": "",
-                "reasoning": "LLM unavailable; autonomous defensive posture.",
+                "reasoning": "Local fallback while the model is unavailable.",
             })
+            if len(commands) >= 8:
+                break
 
     return {
         "commands": commands,
-        "narrative_broadcast": narrative,
+        "narrative_broadcast": "",
         "weather_command": "",
         "time_override": -1,
         "llm_unavailable": True,
@@ -4027,12 +4090,8 @@ async def call_llm(
     if _consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD and now < _circuit_open_until:
         remaining = _circuit_open_until - now
         log.warning("Circuit breaker OPEN (%d consecutive failures). "
-                     "Skipping LLM for %.0fs. Using cached/emergency fallback.",
+                    "Skipping LLM for %.0fs. Using local fallback.",
                      _consecutive_failures, remaining)
-        cached = _last_good_responses.get(session_id)
-        if cached:
-            log.info("Returning cached last-good response for session %s", session_id)
-            return cached
         return _emergency_fallback_response(game_state)
 
     # ── Request deduplication: coalesce rapid-fire SITREPs for same session ──
@@ -4136,7 +4195,7 @@ async def _call_llm_inner(
             stats["empty_llm_responses"] = stats.get("empty_llm_responses", 0) + 1
             log.warning("LLM returned 0 commands after all parse attempts — "
                         "generating emergency defensive hold")
-            result = _emergency_fallback_response(game_state)
+            return _emergency_fallback_response(game_state)
 
         history.add_message(HumanMessage(content=user_message))
         history.add_message(AIMessage(content=json.dumps(result, default=str)))
@@ -4153,7 +4212,6 @@ async def _call_llm_inner(
         # Success: reset circuit breaker, cache good response
         _consecutive_failures = 0
         _last_good_responses[session_id] = validated
-        _delivered_sessions.discard(session_id)  # fresh result — allow delivery
         return validated
 
     except Exception as e:
@@ -4162,11 +4220,10 @@ async def _call_llm_inner(
         fallback_result = await _fallback_call(full_msg, history, game_state=game_state)
         _assert_session_current(epoch)
 
-        if fallback_result.get("commands"):
+        if fallback_result.get("commands") and not fallback_result.get("llm_unavailable"):
             # Fallback succeeded — reset circuit breaker
             _consecutive_failures = 0
             _last_good_responses[session_id] = fallback_result
-            _delivered_sessions.discard(session_id)  # fresh result — allow delivery
         else:
             # Both primary and fallback failed — advance circuit breaker
             _consecutive_failures += 1
@@ -4684,6 +4741,29 @@ _TACTICAL_COMMAND_TYPES = {
     "breach", "patrol_cloverleaf", "patrol_zigzag", "bounding_overwatch",
     "hull_down", "overwatch_position", "dismount_assault",
 }
+
+
+def _select_actionable_orders(batch: dict, game_state: dict, *, one_per_unit: bool = False) -> dict:
+    """Use real, living unit IDs for tactical orders. Spawns get separate follow-up orders."""
+    known_units = set()
+    for key in ("enemy_units", "friendly_units", "ai_groups", "vehicle_states"):
+        for unit in game_state.get(key, []):
+            uid = unit.get("unit_id") or unit.get("group_id") or unit.get("vehicle_id") or unit.get("id")
+            if uid and uid != "new" and unit.get("health_pct", 1.0) > 0:
+                known_units.add(uid)
+    kept = []
+    ordered = set()
+    commands = batch.get("commands", [])
+    for cmd in commands:
+        if cmd.get("command_type") in _TACTICAL_COMMAND_TYPES:
+            uid = cmd.get("unit_id")
+            if uid not in known_units or (one_per_unit and uid in ordered):
+                continue
+            ordered.add(uid)
+        kept.append(cmd)
+    if len(kept) != len(commands):
+        log.info("Dropped %d tactical orders for unknown, dead, or already ordered units", len(commands) - len(kept))
+    return {**batch, "commands": kept}
 
 # Track consecutive passive turns for action forcing
 _consecutive_passive_turns: int = 0
@@ -7826,12 +7906,12 @@ async def dashboard_game_reset(game_id: str):
     return data
 
 
-# Background task: runs the LLM pipeline and caches results for the next SITREP.
+# Background task: runs the LLM pipeline without blocking game requests.
 _background_llm_task: Optional[asyncio.Task] = None
 
 
-def _sanitize_response(commands: dict, *, side_operation_start: dict | None = None) -> dict:
-    """Strip legacy commands to the Enfusion batch fields, then attach an optional Core start.
+def _sanitize_response(commands: dict) -> dict:
+    """Finalize AI commands as the Enfusion batch fields.
     Narrative broadcasts are suppressed — the LLM fabricates them
     and they don't reflect real game events."""
     sanitized_cmds = []
@@ -7847,17 +7927,12 @@ def _sanitize_response(commands: dict, *, side_operation_start: dict | None = No
         if c.get("command_type") not in ("objective_create", "objective_complete", "objective_fail"):
             c["narrative"] = ""      # strip per-command narrative on other types
         sanitized_cmds.append(c)
-    response = {
+    return {
         "commands": sanitized_cmds,
         "narrative_broadcast": "",    # always blank — not real
         "weather_command": commands.get("weather_command", ""),
         "time_override": commands.get("time_override", -1),
     }
-    if side_operation_start is not None:
-        # Only the scoped side-operation loop, never the raw model or legacy
-        # command cache, can supply this sibling of the legacy batch fields.
-        response["side_operation_start"] = side_operation_start
-    return response
 
 
 async def _choose_side_operation(
@@ -7974,6 +8049,90 @@ async def _execute_single_rcon_command(command: str, source: str = "manual") -> 
     return entry
 
 
+async def _request_game_decision(game_state, tactical_intel, battle_plan, session_id, user_message, epoch):
+    if not AGENTS_ENABLED or _agent_orchestrator is None:
+        commands = await call_llm(user_message, session_id=session_id,
+                                  tactical_intel=tactical_intel, game_state=game_state)
+        # Pipeline additions belong to this batch, not the model fallback cache.
+        return {**commands, "commands": [dict(cmd) for cmd in commands["commands"]]}
+
+    diff_params_obj = _tactical_analyzer.difficulty_controller.get_parameters()
+    import dataclasses as _dc
+    diff_params = _dc.asdict(diff_params_obj) if _dc.is_dataclass(diff_params_obj) else diff_params_obj
+    diff_params["tier"] = _tactical_analyzer.difficulty_controller.current_tier.value
+    diff_params["modifier"] = _tactical_analyzer.difficulty_modifier
+    diff_params["mercy_active"] = getattr(_tactical_analyzer.difficulty_controller, "mercy_active", False)
+    commands = await _agent_orchestrator.run_cycle(
+        game_state=game_state,
+        tactical_intel=tactical_intel,
+        battle_plan=battle_plan,
+        difficulty_params=diff_params,
+        session_id=session_id,
+    )
+    _assert_session_current(epoch)
+
+    history = get_session_history(session_id)
+    history.add_message(HumanMessage(content=user_message))
+    history.add_message(AIMessage(content=json.dumps(commands, default=str)))
+    _update_dead_vehicle_tracking(game_state)
+    validated = _validate_command_batch(commands)
+    validated = _filter_hallucinated_units(validated, game_state)
+    validated = _enforce_spawn_proximity(validated, game_state)
+    validated = _prioritize_commands(validated)
+    validated = _prune_unavailable_capability_commands(validated, game_state)
+    if game_state:
+        battle_plan.update_from_commands(validated, game_state)
+    await _maybe_compact_memory(session_id)
+    _assert_session_current(epoch)
+    return validated
+
+
+async def _stage_game_decision(commands, session_id, delivery, epoch, player_count, mission_time,
+                               response_time_ms, *, source="llm"):
+    wire_batch = _sanitize_response(commands)
+    cmd_count = len(wire_batch["commands"])
+    async with _state_lock:
+        _assert_session_current(epoch)
+        # Don't send or log a result as ready if its requesting match has moved on.
+        now = time.monotonic()
+        if _command_deliveries.get(session_id) is not delivery or now - delivery.reported_at > _PICKUP_TTL:
+            return
+        _replay.record("commands", commands, session_id=session_id)
+        _metrics.record_response(response_time_ms)
+        _update_session_stats_from_commands(session_id, commands)
+        bp = _get_battle_plan(session_id)
+        op_mgr = _get_operation_manager(session_id)
+        stats["total_commands_issued"] += cmd_count
+        command_log.append({
+            "timestamp": time.time(),
+            "mission_time": mission_time,
+            "player_count": player_count,
+            "command_count": cmd_count,
+            "commands": commands,
+            "source": source,
+            "session_id": session_id,
+            "battle_phase": bp.current_phase,
+            "difficulty": _tactical_analyzer.difficulty_modifier,
+            "pacing_state": _adaptive_pacing._activity_state,
+            "pacing_phase": _adaptive_pacing._current_phase,
+            "pacing_intensity": _adaptive_pacing._intensity_multiplier,
+            "operation": op_mgr.operation_name,
+            "operation_phase": op_mgr.current_phase,
+            "operation_spawn_rate": op_mgr.get_spawn_rate_multiplier(),
+            "response_time_ms": response_time_ms,
+        })
+        delivery.batch = wire_batch
+        delivery.ready_at = time.monotonic()
+
+    log.info("BG SITREP -> %d cmds | %s | op:%s/%s(%.1fx) | diff:%.2f | pacing:%s/%s(%.1fx) | %d players | %.0fs | %.1fs | %s",
+             cmd_count, bp.current_phase,
+             op_mgr.operation_name, op_mgr.current_phase, op_mgr.get_spawn_rate_multiplier(),
+             _tactical_analyzer.difficulty_modifier,
+             _adaptive_pacing._activity_state, _adaptive_pacing._current_phase,
+             _adaptive_pacing._intensity_multiplier,
+             player_count, mission_time, response_time_ms / 1000, source)
+
+
 async def _process_sitrep_background(
     game_state: dict,
     tactical_intel: dict,
@@ -7982,8 +8141,9 @@ async def _process_sitrep_background(
     user_message: str,
     player_count: int,
     mission_time: float,
+    delivery: _CommandDelivery,
 ):
-    """Heavy LLM processing in background. Caches results for next SITREP."""
+    """Process a full report and stage the finalized batch for delivery."""
     if not _llm_enabled():
         return
     epoch = _session_epoch
@@ -8011,56 +8171,30 @@ async def _process_sitrep_background(
         # Sync operation phase with BattlePlan
         op_mgr.sync_battle_plan_phase(battle_plan)
 
-        _llm_call_start = time.time()
+        _llm_call_start = time.monotonic()
+        try:
+            async with asyncio.timeout(_GAME_DECISION_DEADLINE):
+                commands = await _request_game_decision(
+                    game_state, tactical_intel, battle_plan, session_id, user_message, epoch,
+                )
+        except TimeoutError:
+            _assert_session_current(epoch)
+            stats["game_decision_timeouts"] = stats.get("game_decision_timeouts", 0) + 1
+            log.warning("Game decision deadline reached (%.0fs); using local defensive fallback", _GAME_DECISION_DEADLINE)
+            commands = empty_response("game_decision_timeout")
 
-        if AGENTS_ENABLED and _agent_orchestrator is not None:
-            diff_params_obj = _tactical_analyzer.difficulty_controller.get_parameters()
-            import dataclasses as _dc
-            diff_params = _dc.asdict(diff_params_obj) if _dc.is_dataclass(diff_params_obj) else diff_params_obj
-            diff_params["tier"] = _tactical_analyzer.difficulty_controller.current_tier.value
-            diff_params["modifier"] = _tactical_analyzer.difficulty_modifier
-            diff_params["mercy_active"] = getattr(_tactical_analyzer.difficulty_controller, "mercy_active", False)
-            commands = await _agent_orchestrator.run_cycle(
-                game_state=game_state,
-                tactical_intel=tactical_intel,
-                battle_plan=battle_plan,
-                difficulty_params=diff_params,
-                session_id=session_id,
+        _llm_response_time_ms = round((time.monotonic() - _llm_call_start) * 1000)
+        if commands.get("llm_unavailable"):
+            # Use fresh game reports, not the model's old view or invented reinforcements.
+            latest = next((row["state"] for row in reversed(game_history)
+                           if row["state"]["mission_id"] == session_id), game_state)
+            await _stage_game_decision(
+                _emergency_fallback_response(latest), session_id, delivery, epoch,
+                latest["player_count"], latest["mission_time_seconds"], _llm_response_time_ms, source="local_fallback",
             )
-            _assert_session_current(epoch)
+            return
 
-            history = get_session_history(session_id)
-            history.add_message(HumanMessage(content=user_message))
-            history.add_message(AIMessage(content=json.dumps(commands, default=str)))
-            _update_dead_vehicle_tracking(game_state)
-            validated = _validate_command_batch(commands)
-            validated = _filter_hallucinated_units(validated, game_state)
-            validated = _enforce_spawn_proximity(validated, game_state)
-            validated = _prioritize_commands(validated)
-            validated = _prune_unavailable_capability_commands(validated, game_state)
-            if game_state:
-                battle_plan.update_from_commands(validated, game_state)
-            await _maybe_compact_memory(session_id)
-            commands = validated
-        else:
-            commands = await call_llm(user_message, session_id=session_id,
-                                      tactical_intel=tactical_intel, game_state=game_state)
-
-        _llm_response_time_ms = round((time.time() - _llm_call_start) * 1000)
-
-        async with _state_lock:
-            _assert_session_current(epoch)
-            if pending_manual_commands:
-                while pending_manual_commands:
-                    m = pending_manual_commands.pop(0)
-                    commands["commands"].extend(m.get("commands", []))
-                    if m.get("narrative_broadcast"):
-                        commands["narrative_broadcast"] = m["narrative_broadcast"]
-                    if m.get("weather_command"):
-                        commands["weather_command"] = m["weather_command"]
-                    if m.get("time_override", -1) >= 0:
-                        commands["time_override"] = m["time_override"]
-
+        commands = _select_actionable_orders(commands, game_state)
         commands = _prune_unavailable_capability_commands(commands, game_state)
 
         diff_params = _tactical_analyzer.difficulty_controller.get_parameters()
@@ -8224,57 +8358,17 @@ async def _process_sitrep_background(
             log.info("Operation injected %d phase commands (%s, phase=%s)",
                      len(op_cmds), op_mgr.operation_name, op_mgr.current_phase)
 
-        # Final sort: post-processing may have injected spawns after the initial
-        # prioritize pass.  Re-sort so all spawns land before tactical orders.
-        commands = _prioritize_commands(commands)
+        # Keep the highest-priority primary order for each unit after all injectors.
+        # Otherwise a later patrol/move can overwrite an attack in the same reply.
+        commands = _select_actionable_orders(_prioritize_commands(commands), game_state, one_per_unit=True)
 
         # Spawn follow-up: inject default orders for any newly spawned unit
         # that still has no orders after the full pipeline (runs after sort so
         # ID prediction matches the game's sequential assignment).
         commands = _inject_spawn_followup_orders(commands, game_state)
 
-        _replay.record("commands", commands, session_id=session_id)
-        _metrics.record_response(_llm_response_time_ms)
-
-        # Update cumulative session stats from outgoing commands
-        _update_session_stats_from_commands(session_id, commands)
-
-        cmd_count = len(commands.get("commands", []))
-        bp = _get_battle_plan(session_id)
-
-        async with _state_lock:
-            _assert_session_current(epoch)
-            stats["total_commands_issued"] += cmd_count
-            command_log.append({
-                "timestamp": time.time(),
-                "mission_time": mission_time,
-                "player_count": player_count,
-                "command_count": cmd_count,
-                "commands": commands,
-                "source": "llm",
-                "session_id": session_id,
-                "battle_phase": bp.current_phase,
-                "difficulty": _tactical_analyzer.difficulty_modifier,
-                "pacing_state": _adaptive_pacing._activity_state,
-                "pacing_phase": _adaptive_pacing._current_phase,
-                "pacing_intensity": _adaptive_pacing._intensity_multiplier,
-                "operation": op_mgr.operation_name,
-                "operation_phase": op_mgr.current_phase,
-                "operation_spawn_rate": op_mgr.get_spawn_rate_multiplier(),
-                "response_time_ms": _llm_response_time_ms,
-            })
-
-        log.info("BG SITREP -> %d cmds | %s | op:%s/%s(%.1fx) | diff:%.2f | pacing:%s/%s(%.1fx) | %d players | %.0fs | %.1fs",
-                 cmd_count, bp.current_phase,
-                 op_mgr.operation_name, op_mgr.current_phase, op_mgr.get_spawn_rate_multiplier(),
-                 _tactical_analyzer.difficulty_modifier,
-                 _adaptive_pacing._activity_state, _adaptive_pacing._current_phase,
-                 _adaptive_pacing._intensity_multiplier,
-                 player_count, mission_time, _llm_response_time_ms / 1000)
-
-        # Cache sanitized response for the next SITREP to pick up
-        _last_good_responses[session_id] = _sanitize_response(commands)
-        _delivered_sessions.discard(session_id)  # fresh result — allow delivery
+        await _stage_game_decision(commands, session_id, delivery, epoch, player_count, mission_time,
+                                   _llm_response_time_ms)
 
     except Exception as e:
         async with _state_lock:
@@ -8347,14 +8441,15 @@ async def game_master(request: Request):
                 len(_sitrep_players),
             )
 
+    player_count = game_state.get("player_count", 0)
+    mission_time = game_state.get("mission_time_seconds", 0)
+    llm_enabled = _llm_enabled()
     async with _state_lock:
         if _resetting or epoch != _session_epoch:
             return _game_command_batch(empty_response())
         game_history.append({"timestamp": time.time(), "state": game_state})
+        delivery = _observe_delivery(session_id, _pickup_id(request), llm_enabled and player_count > 0)
         side_start = _advance_side_operations(validated.side_operations, game_state, epoch)
-
-    player_count = game_state.get("player_count", 0)
-    mission_time = game_state.get("mission_time_seconds", 0)
 
     tactical_intel = _tactical_analyzer.analyze(game_state)
     tactical_intel["weather_controls_available"] = game_state.get("weather_controls_available", True)
@@ -8388,10 +8483,13 @@ async def game_master(request: Request):
     if command_results:
         game_state["_command_results_summary"] = command_results[:10]
 
-    if not _llm_enabled():
+    if not llm_enabled:
         _campaign_state.update_from_sitrep(game_state)
         # The bundled game client receives operator commands in its SITREP
         # reply. Other game clients can use the dedicated polling endpoint.
+        return _game_command_batch(await _take_pending_commands(epoch))
+    if delivery is None:
+        log.info("No players connected — skipping LLM cycle (saving tokens)")
         return _game_command_batch(await _take_pending_commands(epoch))
 
     compact_sitrep = _build_compact_sitrep(game_state)
@@ -8426,14 +8524,7 @@ async def game_master(request: Request):
 
     # ── Async pipeline: return cached commands immediately, process in background ──
     # Enfusion's REST client times out in ~15-20s. The LLM pipeline takes 20-60s.
-    # We return cached commands immediately and kick off LLM processing in background.
-    # The next SITREP picks up the fresh commands from cache.
-
-    # Skip expensive LLM pipeline when no players are connected
-    if player_count == 0:
-        log.info("No players connected — skipping LLM cycle (saving tokens)")
-        return JSONResponse(content=empty_response())
-
+    # Full replies and short polls can claim the finalized batch, whichever arrives first.
     if _background_llm_task and not _background_llm_task.done():
         log.info("LLM pipeline still running, skipping new cycle")
     else:
@@ -8446,26 +8537,27 @@ async def game_master(request: Request):
                 user_message=user_message,
                 player_count=player_count,
                 mission_time=mission_time,
+                delivery=delivery,
             )
         )
 
-    # Return cached commands immediately (no blocking wait).
-    # Once delivered, suppress re-delivery so the game doesn't execute
-    # the same command batch 2-3 times while the LLM is still processing.
-    cached = _last_good_responses.get(session_id)
-    if cached:
-        if session_id in _delivered_sessions:
-            cmd_count = len(cached.get("commands", []))
-            log.info("Cached %d cmds already delivered for session %s — returning empty",
-                     cmd_count, session_id)
-            return _sanitize_response(empty_response(), side_operation_start=side_start)
-        cmd_count = len(cached.get("commands", []))
-        log.info("Returning cached %d cmds (bg processing)", cmd_count)
-        _delivered_sessions.add(session_id)
-        return _sanitize_response(cached, side_operation_start=side_start)
-
-    log.info("No cached commands yet (first SITREP), returning empty")
-    return _sanitize_response(empty_response(), side_operation_start=side_start)
+    async with _state_lock:
+        if _resetting or epoch != _session_epoch or _command_deliveries.get(session_id) is not delivery:
+            return _game_command_batch(empty_response())
+        ready = _take_ready_batch(delivery, "sitrep")
+        manual = _drain_pending_commands()
+    reply = _game_command_batch(ready or empty_response())
+    reply["commands"] = [*reply["commands"], *manual["commands"]]
+    for field in ("narrative_broadcast", "weather_command"):
+        if manual[field]:
+            reply[field] = manual[field]
+    if manual["time_override"] >= 0:
+        reply["time_override"] = manual["time_override"]
+    if delivery.client_id is not None:
+        reply["command_pickup_v1"] = True
+    if side_start is not None:
+        reply["side_operation_start"] = side_start
+    return reply
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -8487,7 +8579,7 @@ async def health():
         "circuit_breaker_open": time.time() < _circuit_open_until,
         "circuit_breaker_open_until": _circuit_open_until if _circuit_open_until > 0 else None,
         "cached_sessions": len(_last_good_responses),
-        "delivered_sessions": len(_delivered_sessions),
+        "delivered_sessions": sum(d.ready_at is not None and d.batch is None for d in _command_deliveries.values()),
         "inflight_calls": len(_inflight_calls),
         "game_master_processing": any(task is not None and not task.done()
                                       for task in (_background_llm_task, _side_operation_task)),
@@ -8613,13 +8705,13 @@ async def _clear_session_state():
         command_log.clear()
         pending_manual_commands.clear()
         _side_operations.invalidate()
+        _command_deliveries.clear()
     _session_histories.clear()
     _session_access_times.clear()
     _battle_plans.clear()
     _operation_managers.clear()
     _compacted_summaries.clear()
     _last_good_responses.clear()
-    _delivered_sessions.clear()
     _inflight_calls.clear()
     _session_stats.clear()
     _generated_summaries.clear()
@@ -8701,6 +8793,20 @@ async def get_pending_commands():
     return _game_command_batch(await _take_pending_commands())
 
 
+@app.get("/api/game-master/ready", include_in_schema=False)
+async def get_ready_commands(request: Request):
+    """Return a finished AI batch without processing a new situation report."""
+    client_id = _pickup_id(request)
+    if not client_id:
+        raise HTTPException(status_code=400, detail="Invalid pickup ID")
+    async with _state_lock:
+        if _resetting or not _llm_enabled():
+            return _game_command_batch(empty_response())
+        delivery = next((d for d in _command_deliveries.values() if d.client_id == client_id), None)
+        batch = _take_ready_batch(delivery, "poll") if delivery else None
+    return _game_command_batch(batch or empty_response())
+
+
 def _game_command_batch(batch: dict) -> dict:
     # Enfusion's JsonApiStruct expects only command batch fields, with an
     # administrator-supplied broadcast preserved (unlike LLM broadcasts).
@@ -8709,18 +8815,23 @@ def _game_command_batch(batch: dict) -> dict:
 
 async def _take_pending_commands(epoch: int | None = None) -> dict:
     async with _state_lock:
-        if _resetting or (epoch is not None and epoch != _session_epoch) or not pending_manual_commands:
+        if _resetting or (epoch is not None and epoch != _session_epoch):
             return empty_response()
-        merged = empty_response()
-        while pending_manual_commands:
-            b = pending_manual_commands.pop(0)
-            merged["commands"].extend(b.get("commands", []))
-            if b.get("narrative_broadcast"):
-                merged["narrative_broadcast"] = b["narrative_broadcast"]
-            if b.get("weather_command"):
-                merged["weather_command"] = b["weather_command"]
-            if b.get("time_override", -1) >= 0:
-                merged["time_override"] = b["time_override"]
+        return _drain_pending_commands()
+
+
+def _drain_pending_commands() -> dict:
+    """Merge the operator queue while the caller holds _state_lock."""
+    merged = empty_response()
+    for b in pending_manual_commands:
+        merged["commands"].extend(b.get("commands", []))
+        if b.get("narrative_broadcast"):
+            merged["narrative_broadcast"] = b["narrative_broadcast"]
+        if b.get("weather_command"):
+            merged["weather_command"] = b["weather_command"]
+        if b.get("time_override", -1) >= 0:
+            merged["time_override"] = b["time_override"]
+    pending_manual_commands.clear()
     return merged
 
 

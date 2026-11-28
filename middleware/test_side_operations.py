@@ -104,7 +104,7 @@ async def test_supply_completion_offers_same_route_defense_once(bridge):
     replies = await asyncio.gather(bridge.post(initial), bridge.post(initial))
     delivered, = [reply for reply in replies if "side_operation_start" in reply]
     supply = delivered["side_operation_start"]
-    assert [command["command_type"] for command in delivered["commands"]] == ["move"]
+    assert delivered["commands"] == []  # the provider fallback is not a ready game batch
     assert supply == {"version": 1, "session_id": "core-map-a", "revision": 0, "route_id": "east",
                       "operation_id": supply["operation_id"], "kind": "supply_run"}
     assert re.fullmatch(r"[0-9a-f]{32}", supply["operation_id"])

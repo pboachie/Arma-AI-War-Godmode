@@ -47,4 +47,33 @@ For remote self-hosting, keep the default VPS port private and have a TLS revers
 
 Start the middleware with LLM calls disabled, then start the game server. Check its log for the expected Workshop versions and scenario, and check the middleware for an authenticated `POST /api/game-master` returning HTTP `200`. A successful `GET /health` does not verify the addon connection. Before enabling model calls for players, join privately and verify that a returned command appears in-game.
 
+### Faster pickup for ready commands
+
+Core builds with command pickup v1 advertise a fresh per-bridge identifier as
+`pickup_id` on their normal full reports. A compatible middleware confirms
+`command_pickup_v1` in the full reply when the game has players and AI is
+enabled. Core can then fetch finished commands from
+`GET /api/game-master/ready?pickup_id=...` every three seconds, using the same
+game API key. The short poll does not ingest a game report or trigger a model
+call. It does not consume manual commands or start Side Operations.
+If a remote proxy allowlists routes, pass through this `GET` to enable pickup.
+No additional port is needed, and the admin routes stay private.
+
+The full reply remains a fallback. A finished AI batch can be claimed only
+once by either path. As before, a lost response is not replayed. Pickup IDs
+are not credentials, and a replaced or stale connection cannot retrieve old
+batches. Older Core and middleware versions continue to use the full-report
+path without the short poll. This setting changes delivery timing, not model
+latency, report cadence, or provider limits. For a joined playtest with a matched
+Core build, check for `Delivered ... via poll (ready_wait_ms=...)` in the
+middleware log and `Ready pickup received` followed by execution in the game log.
+The measured wait is from middleware readiness to the claim, not model time.
+
+By default, a game decision can use up to 90 seconds including retries. With a
+longer configured provider call timeout, the game decision gets that duration
+plus 30 seconds. If it still cannot finish, the director can give idle,
+reported squads a local hold order without cancelling active orders or
+inventing a story event. The next full report can start a new model decision.
+The command log labels this `local_fallback` so it isn't mistaken for GLM output.
+
 Both published scenarios started and authenticated to loopback middleware on a clean Linux dedicated server. Live player and model behavior, and external HTTPS on a hosting panel, remain unverified.

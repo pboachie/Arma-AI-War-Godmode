@@ -43,10 +43,13 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 your-user@y
 
 Open `http://127.0.0.1:18080/dashboard` on that workstation. The dashboard's protected API calls use `X-API-Key` with the admin key (`GODMODE_API_KEY`). Retrieve that value from `middleware/.env` on the VPS in a private editor and enter it in the dashboard on a trusted workstation. Do not put it in a URL, shell command, addon, or support message.
 
-For an Everon match, select **Everon · satellite** to see player, friendly AI,
-enemy AI, and vehicle tracks on the actual terrain. The dashboard also shows
-reported objectives and recent Game Master decisions, with broadcast and clock
-controls under **Admin commands**. See [tactical dashboard operation](docs/OPERATIONS.md#tactical-dashboard).
+For an Everon match, the dashboard renders the calibrated **Everon · satellite**
+map with player, friendly AI, enemy AI, vehicle, and site tracks. When managing
+multiple isolated Arma servers (such as Everon plus a second Reforger terrain
+like Arland), configure `GODMODE_GAMES_FILE` (or `GODMODE_GAMES_JSON`) on the
+hub middleware to switch servers, inspect fleet health, view calibrated metric
+grid fallbacks for non-Everon maps, and issue per-game broadcast, weather, and
+time controls. See [tactical dashboard operation](docs/OPERATIONS.md#tactical-dashboard).
 
 ## Play a match with the addon
 

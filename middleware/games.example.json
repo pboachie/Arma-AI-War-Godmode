@@ -1,0 +1,36 @@
+{
+  "include_local": true,
+  "games": [
+    {
+      "id": "everon",
+      "name": "Everon Operations",
+      "kind": "local",
+      "default": true,
+      "scenario": "AI War - Everon",
+      "terrain": {
+        "id": "everon",
+        "name": "Everon",
+        "size_m": 12800,
+        "basemap": "everon",
+        "grid_step_m": 1000
+      },
+      "max_players": 24
+    },
+    {
+      "id": "arland",
+      "name": "Arland Conflict",
+      "kind": "remote",
+      "base_url": "http://127.0.0.1:8081",
+      "admin_api_key_file": "/run/secrets/arland_admin_api_key",
+      "scenario": "AI War - Arland",
+      "terrain": {
+        "id": "arland",
+        "name": "Arland",
+        "size_m": 4096,
+        "basemap": "grid",
+        "grid_step_m": 500
+      },
+      "max_players": 16
+    }
+  ]
+}

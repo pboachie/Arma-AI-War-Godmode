@@ -41,6 +41,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     }
     GAME_ROUTES = {
         ("POST", "/api/game-master"), ("GET", "/api/pending-commands"),
+        ("GET", "/api/game-master/ready"),
     }
 
     def __init__(self, app, api_key: str = "", game_api_key: str = ""):
@@ -92,7 +93,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             bucket = "rcon"
         elif (method, path) == ("POST", "/api/game-master"):
             bucket = "report"
-        elif (method, path) == ("GET", "/api/pending-commands"):
+        elif method == "GET" and path in {"/api/pending-commands", "/api/game-master/ready"}:
             bucket = "poll"
         else:
             return await call_next(request)

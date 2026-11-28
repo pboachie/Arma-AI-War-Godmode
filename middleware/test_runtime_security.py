@@ -739,3 +739,259 @@ def test_operator_chat_is_admin_only_grounded_and_advisory(runtime, monkeypatch)
         assert failure.status_code == 502 and "private-provider-error" not in failure.text
         monkeypatch.setattr(server, "_circuit_open_until", time.time() + 60)
         assert client.post(path, headers=ADMIN_HEADER, json=body).status_code == 503
+
+
+def test_fast_pickup_claims_only_finalized_game_batches_once(runtime, monkeypatch):
+    module = runtime()
+    # This test exercises many full reports within one second. Rate limits are tested separately.
+    module.app.user_middleware = [
+        wrapper for wrapper in module.app.user_middleware if wrapper.cls is not auth.RateLimitMiddleware
+    ]
+    old = "game-runtime-a-0001"
+    new = "game-runtime-b-0002"
+    base = "/api/game-master"
+    report = {"mission_id": "everon-test", "player_count": 1}
+    wire = {**EMPTY_BATCH, "commands": [{"command_type": "move", "unit_id": "test-unit"}]}
+    monkeypatch.setattr(module, "_llm_enabled", lambda: True)
+
+    async def hold_decision(**kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, "_process_sitrep_background", hold_decision)
+    with TestClient(module.app) as client:
+        def post(identifier=None, players=1):
+            return client.post(base, params={"pickup_id": identifier} if identifier else {},
+                               headers=GAME_HEADER, json={**report, "player_count": players}).json()
+
+        def poll(identifier, headers=GAME_HEADER):
+            return client.get(base + "/ready", params={"pickup_id": identifier}, headers=headers)
+
+        assert poll(old, {}).status_code == 401
+        assert poll(old, ADMIN_HEADER).status_code == 401
+        assert poll("short").status_code == 400
+        assert client.get(base + "/ready", params=[("pickup_id", old), ("pickup_id", new)],
+                          headers=GAME_HEADER).status_code == 400
+        assert poll(old).json() == EMPTY_BATCH
+        assert post(old) == {**EMPTY_BATCH, "command_pickup_v1": True}
+        task = module._background_llm_task
+        p = module._command_deliveries["everon-test"]
+        duplicate = client.post(base, params={"pickup_id": old}, headers=GAME_HEADER,
+                                json={**report, "mission_id": "different-match"})
+        assert duplicate.json() == EMPTY_BATCH  # cannot steal another match's pickup ID
+        original_requests = module.stats["total_requests"]
+        module._last_good_responses["everon-test"] = wire
+        assert poll(old).json() == EMPTY_BATCH  # not the raw last-good/fallback response
+        assert module.stats["total_requests"] == original_requests
+        assert module._background_llm_task is task
+        p.batch, p.ready_at = wire, time.monotonic()
+        assert poll(new).json() == EMPTY_BATCH
+        assert poll(old).json() == wire
+        assert poll(old).json() == EMPTY_BATCH
+        assert post(old) == {**EMPTY_BATCH, "command_pickup_v1": True}
+
+        p.batch, p.ready_at = wire, time.monotonic()
+        assert post(old) == {**wire, "command_pickup_v1": True}
+        assert poll(old).json() == EMPTY_BATCH
+        p.batch, p.ready_at = wire, time.monotonic()
+        assert post(new) == {**EMPTY_BATCH, "command_pickup_v1": True}
+        assert poll(old).json() == poll(new).json() == EMPTY_BATCH
+
+        p = module._command_deliveries["everon-test"]
+        p.batch, p.ready_at = wire, time.monotonic() - module._PICKUP_TTL - 1
+        assert poll(new).json() == EMPTY_BATCH
+        p.batch, p.ready_at = wire, time.monotonic()
+        p.reported_at -= module._PICKUP_TTL + 1
+        assert poll(new).json() == EMPTY_BATCH
+        p.batch, p.ready_at = wire, time.monotonic()
+        empty = post(new, players=0)
+        assert empty["commands"] == [] and "command_pickup_v1" not in empty
+        # The new claim path neither drains the separate manual queue nor returns side-operation starts.
+        module.pending_manual_commands.append({**EMPTY_BATCH, "narrative_broadcast": "Admin only"})
+        assert poll(new).json() == EMPTY_BATCH
+        assert client.get("/api/pending-commands", headers=GAME_HEADER).json()["narrative_broadcast"] == "Admin only"
+        assert "command_pickup_v1" not in post()
+        assert post(new) == {**EMPTY_BATCH, "command_pickup_v1": True}
+        p = module._command_deliveries["everon-test"]
+        p.batch, p.ready_at = wire, time.monotonic()
+        assert post() == EMPTY_BATCH  # switching to legacy retires the previous destination
+        assert poll(new).json() == EMPTY_BATCH
+
+
+def test_fast_pickup_does_not_negotiate_when_the_model_is_disabled(runtime):
+    module = runtime()
+    params = {"pickup_id": "disabled-test-0001"}
+    with TestClient(module.app) as client:
+        result = client.post("/api/game-master", headers=GAME_HEADER, params=params,
+                             json={"mission_id": "test-disabled", "player_count": 1})
+        assert result.json() == EMPTY_BATCH
+        assert not module._command_deliveries and module._background_llm_task is None
+        assert client.get("/api/game-master/ready", headers=GAME_HEADER, params=params).json() == EMPTY_BATCH
+
+
+def test_fast_pickup_uses_existing_authenticated_poll_budget(runtime, monkeypatch):
+    module = runtime()
+    monkeypatch.setattr(auth, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    with TestClient(module.app) as client:
+        path = "/api/game-master/ready"
+        params = {"pickup_id": "rate-test-000001"}
+        for _ in range(10):
+            assert client.get(path, params=params).status_code == 401
+        assert client.get("/api/pending-commands", headers=GAME_HEADER).status_code == 200
+        for _ in range(9):
+            assert client.get(path, params=params, headers=GAME_HEADER).status_code == 200
+        rejected = client.get(path, params=params, headers=GAME_HEADER)
+        assert rejected.status_code == 429 and rejected.headers["retry-after"] == "1"
+
+
+def test_fast_pickup_delivers_a_completed_pipeline_before_the_next_report(runtime, monkeypatch):
+    module = runtime()
+    monkeypatch.setattr(module, "_llm_enabled", lambda: True)
+    client_id = "pipeline-probe-0001"
+    report = {"mission_id": "test-fast-delivery", "player_count": 1,
+              "enemy_units": [{"unit_id": "fixture-squad", "position": [2500, 29, 4690]}], "players": [
+        {"player_id": 1, "position": [2600, 27, 4700]},
+    ]}
+
+    async def check():
+        can_finish = asyncio.Event()
+        model_started = asyncio.Event()
+
+        async def model(*args, **kwargs):
+            model_started.set()
+            await can_finish.wait()
+            return {**module.empty_response(), "commands": [
+                {"command_type": "move", "unit_id": "fixture-squad", "target_position": "2610,27,4710"},
+            ]}
+
+        fake = AsyncMock(side_effect=model)
+        monkeypatch.setattr(module, "call_llm", fake)
+        async with AsyncClient(transport=ASGITransport(app=module.app), base_url="http://test") as client:
+            try:
+                params = {"pickup_id": client_id}
+                full = await client.post("/api/game-master", headers=GAME_HEADER, params=params, json=report)
+                assert full.json() == {**EMPTY_BATCH, "command_pickup_v1": True}
+                await asyncio.wait_for(model_started.wait(), 2)
+                poll = "/api/game-master/ready"
+                assert (await client.get(poll, headers=GAME_HEADER, params=params)).json() == EMPTY_BATCH
+                op = await client.post("/api/manual-command", headers=ADMIN_HEADER,
+                                       json={**EMPTY_BATCH, "narrative_broadcast": "Admin broadcast", "time_override": 9.25})
+                assert op.status_code == 200
+                can_finish.set()
+                await asyncio.wait_for(module._background_llm_task, 3)
+                results = await asyncio.gather(*[client.get(poll, headers=GAME_HEADER, params=params) for _ in range(2)])
+                nonempty, = [r.json() for r in results if r.json()["commands"]]
+                assert any(x["command_type"] == "move" for x in nonempty["commands"])
+                assert not nonempty["narrative_broadcast"]
+                assert "side_operation_start" not in nonempty
+                assert fake.await_count == 1
+                assert module.stats["total_requests"] == 1
+                full = await client.post("/api/game-master", headers=GAME_HEADER, params=params, json=report)
+                assert full.json() == {**EMPTY_BATCH, "command_pickup_v1": True,
+                                      "narrative_broadcast": "Admin broadcast", "time_override": 9.25}
+            finally:
+                await module._cancel_session_work()
+
+    asyncio.run(check())
+
+
+def test_replaces_a_stalled_game_turn_with_local_holds_and_frees_the_next_turn(runtime, monkeypatch):
+    module = runtime()
+    monkeypatch.setattr(module, "_llm_enabled", lambda: True)
+    monkeypatch.setattr(module, "_GAME_DECISION_DEADLINE", 0.05)
+    params = {"pickup_id": "deadline-bridge-0001"}
+    path = "/api/game-master"
+    report = {"mission_id": "test-deadline", "player_count": 1,
+              "enemy_units": [
+                  {"unit_id": "squad_idle", "position": [2500, 20, 4600]},
+                  {"unit_id": "squad_on_task", "position": [2550, 25, 4670], "current_order": "attack"},
+                  {"unit_id": "squad_engaging", "position": [2510, 25, 4630], "is_engaging": True},
+                  {"unit_id": "squad_dead", "position": [2530, 21, 4610], "health_pct": 0},
+              ]}
+
+    async def check():
+        provider_cancelled = asyncio.Event()
+
+        async def model(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                provider_cancelled.set()
+
+        fake = AsyncMock(side_effect=model)
+        monkeypatch.setattr(module, "call_llm", fake)
+        async with AsyncClient(transport=ASGITransport(app=module.app), base_url="http://test") as client:
+            async def post():
+                return (await client.post(path, headers=GAME_HEADER, params=params, json=report)).json()
+
+            try:
+                assert await post() == {**EMPTY_BATCH, "command_pickup_v1": True}
+                await asyncio.wait_for(module._background_llm_task, 2)
+                assert provider_cancelled.is_set() and fake.await_count == 1
+                result = await client.get(path + "/ready", params=params, headers=GAME_HEADER)
+                orders = result.json()["commands"]
+                assert [(cmd["command_type"], cmd["unit_id"]) for cmd in orders] == [("defend", "squad_idle")]
+                assert list(map(float, orders[0]["target_position"].split(","))) == [2500, 20, 4600]
+                assert module.command_log[-1]["source"] == "local_fallback"
+                assert module.stats["game_decision_timeouts"] == 1
+                assert await post() == {**EMPTY_BATCH, "command_pickup_v1": True}
+                await asyncio.wait_for(module._background_llm_task, 2)
+                assert fake.await_count == 2
+            finally:
+                await module._cancel_session_work()
+
+    asyncio.run(check())
+
+
+def test_tactical_orders_require_live_units_and_do_not_override_a_higher_priority_order(runtime):
+    module = runtime()
+    report = {"enemy_units": [{"unit_id": "squad_4"}, {"unit_id": "squad_8", "health_pct": 0}]}
+    batch = {"commands": [
+        {"command_type": "spawn_infantry", "unit_id": "new"},
+        {"command_type": "patrol", "unit_id": "squad_4"},
+        {"command_type": "flank_right", "unit_id": "new"},
+        {"command_type": "attack", "unit_id": "squad_4"},
+        {"command_type": "seek_and_destroy", "unit_id": "squad_8"},
+        {"command_type": "move", "unit_id": "squad_99"},
+        {"command_type": "objective_create"},
+    ]}
+    orders = module._select_actionable_orders(module._prioritize_commands(batch), report, one_per_unit=True)
+    assert [cmd["command_type"] for cmd in orders["commands"]] == ["spawn_infantry", "attack", "objective_create"]
+
+
+def test_legacy_report_cannot_take_raw_or_replaced_inflight_decisions(runtime, monkeypatch):
+    module = runtime()
+    monkeypatch.setattr(module, "_llm_enabled", lambda: True)
+    path = "/api/game-master"
+    report = {"mission_id": "test-legacy-delivery", "player_count": 1}
+
+    async def check():
+        can_finish = asyncio.Event()
+        raw = {**EMPTY_BATCH, "commands": [
+            {"command_type": "set_time", "parameters": "9.25"},
+        ]}
+
+        async def model(*args, **kwargs):
+            module._last_good_responses[report["mission_id"]] = raw
+            await can_finish.wait()
+            return raw
+
+        monkeypatch.setattr(module, "call_llm", model)
+        async with AsyncClient(transport=ASGITransport(app=module.app), base_url="http://test") as client:
+            async def post(params=None):
+                return (await client.post(path, headers=GAME_HEADER, params=params, json=report)).json()
+
+            try:
+                new_bridge = {"pickup_id": "replaced-bridge-0001"}
+                assert await post(new_bridge) == {**EMPTY_BATCH, "command_pickup_v1": True}
+                assert await post() == EMPTY_BATCH
+                can_finish.set()
+                await module._background_llm_task
+                assert await post() == EMPTY_BATCH  # even the finished result belonged to the old bridge
+                await module._background_llm_task  # legacy now has its own finalized batch
+                legacy = await post()
+                assert "command_pickup_v1" not in legacy
+                assert any(c["command_type"] == "set_time" for c in legacy["commands"])
+            finally:
+                await module._cancel_session_work()
+
+    asyncio.run(check())

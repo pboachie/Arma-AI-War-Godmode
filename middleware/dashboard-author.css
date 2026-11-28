@@ -1,0 +1,21 @@
+/* Dynamic World author panel and map layer. */
+#view-author h2 { margin-bottom: 4px; }
+#view-author .author-write-game { color: var(--amber); font-size: .82rem; font-weight: 680; overflow-wrap: anywhere; }
+#view-author .private-layer { display: flex; align-items: center; gap: 6px; color: var(--site); font-size: .82rem; }
+#view-author .private-layer input { min-height: 0; accent-color: var(--site); }
+#view-author .author-form { border: 0; padding: 0; margin: 0; min-width: 0; }
+#view-author .author-form label { display: grid; gap: 3px; font-size: .8rem; color: var(--muted); min-width: 0; }
+#view-author .author-form input, #view-author .author-form select, #view-author .author-form textarea { width: 100%; min-width: 0; }
+#view-author .author-form textarea { min-height: 60px; resize: vertical; }
+#view-author .author-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; align-items: end; }
+#view-author #author-actions, #view-author #author-status { margin-top: 0; }
+#view-author #draft-list button { width: 100%; justify-content: flex-start; text-align: left; overflow-wrap: anywhere; }
+#view-author #draft-list button[aria-pressed="true"] { border-color: var(--player); }
+
+#author-layer .author-zone { fill: var(--amber); fill-opacity: .15; stroke: var(--amber); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+#author-layer .author-zone.secret { fill: var(--site); stroke: var(--site); stroke-dasharray: 4 3; }
+#author-layer .author-zone.editing { stroke: var(--player); stroke-width: 2.5; }
+#author-layer .author-pin { fill: var(--amber); stroke: #121a14; stroke-width: 2; vector-effect: non-scaling-stroke; }
+#author-layer .author-pin.secret { fill: var(--site); }
+#author-layer .author-pin.editing { fill: var(--player); }
+#battle-map[data-author-place="true"]:not([data-drag="true"]) { cursor: crosshair; }

@@ -5,12 +5,10 @@ Start with the [Linux middleware installer](../README.md#start-the-middleware-on
 ## Observe your game
 
 1. Open the dashboard over an [SSH tunnel](../README.md#open-the-dashboard). Enter the middleware's **admin** key. The game uses a separate key from its profile. Neither goes in the URL.
-2. Select a game in **Fleet** and check that its latest game report is fresh. Choose **Map** to inspect player, AI, vehicle, and objective locations. **AI Ops** separates planned decisions from what the game reports it executed.
-3. Open **Field intelligence** for that selected game and unlock it with the same hub key. Use **Tracks** to search the roster, filter mounted players, and inspect a reported vehicle, seat, or movement trail. Missing values mean the running game did not report them. The dashboard does not infer names or vehicle occupancy.
+2. Select a game in **Fleet** and check that its latest report is fresh. Its map, Sitrep, AI Ops, Author, and controls all stay in the same unlocked dashboard. **AI Ops** separates planned decisions from what the game reports it executed.
+3. Open **Tracks** for the roster and use the map's **Filters** to search or show mounted players. Select a track to see reported vehicle and seat details and the player's movement trail. The cyan **Player heading** cone shows reported facing. It is not field of view, and there is no cone when heading is missing. **Focus players** can reveal players hidden by those filters. Players without reported coordinates are counted as unlocated, not drawn at a guessed position.
 
-![Mounted-player and AI tracks in the Everon Field Intelligence view](media/field-intelligence-everon.jpg)
-
-Everon Conflict and Relay Rush both run on Everon. Switching between them keeps the same terrain and changes the tracks, objective feed, and write target. Switching to Arland shows relief sampled from the stock engine terrain. For other terrains, an operator can configure a correctly sized metric grid. Keep the admin dashboard private even if the game is public.
+Everon Conflict and Relay Rush both run on Everon. Switching between them keeps the terrain and changes the tracks, objective feed, and write target. Arland uses color relief drawn from the stock engine terrain. Choose **Reduced color** under **Filters** for the original Arland relief or muted Everon satellite. Other terrains can use a correctly sized metric grid. Keep the admin dashboard private even if the game is public.
 
 ## Run a fleet from one dashboard
 
@@ -18,13 +16,11 @@ Use the same middleware release for all instances, but give each game its own mi
 
 For same-host native services, your private middleware endpoints can be loopback ports like 8080, 8081, and 8082. If the hub and peers run in different Docker containers, the hub's loopback is not the peers'. Use a shared, private Docker network and stable peer hostnames. Configure the hubs and peer credentials server-side with [the fleet registry example](../middleware/games.example.json) and [operator runbook](OPERATIONS.md#multi-server-fleet-mode).
 
-On a phone, choose your server from the compact selector and use the bottom navigation to switch between **Map**, **Fleet**, **Sitrep**, **AI Ops**, and **Controls**. Expand the map filters only when you need them.
-
-<img src="media/fleet-mobile.jpg" alt="Mobile tactical dashboard with a server selector, Everon map, and bottom navigation" width="380">
+On a phone, choose a server from the compact selector and use the bottom navigation to switch between **Map**, **Fleet**, **Sitrep**, **AI Ops**, **Author**, and **Controls**. Controls also contains chat. Author keeps the map visible for placement. Old Field Intelligence links open the same dashboard on the bookmarked game.
 
 ## Author a Dynamic World objective
 
-Run **AI War – Core 1.0.11** with **AI War – Dynamic World 1.0.1** and a middleware release with Field Intelligence. Dynamic World extends supported **stock Conflict** matches. It does not convert the separate AI War Everon Conflict or Relay Rush scenarios. On a new Arland server use the stock mission ID <code>{C41618FD18E9D714}Missions/23_Campaign_Arland.conf</code>. For stock Everon use <code>{ECC61978EDCC2B5A}Missions/23_Campaign.conf</code>. [Dynamic World on Workshop](https://reforger.armaplatform.com/workshop/144133450A9678A7)
+Run **AI War – Core 1.0.11** with **AI War – Dynamic World 1.0.1** and a middleware release with authoring support. Dynamic World extends supported **stock Conflict** matches. It does not convert the separate AI War Everon Conflict or Relay Rush scenarios. On a new Arland server use the stock mission ID <code>{C41618FD18E9D714}Missions/23_Campaign_Arland.conf</code>. For stock Everon use <code>{ECC61978EDCC2B5A}Missions/23_Campaign.conf</code>. [Dynamic World on Workshop](https://reforger.armaplatform.com/workshop/144133450A9678A7)
 
 Pin both mods in your private Workshop mods file.
 
@@ -36,17 +32,21 @@ Pin both mods in your private Workshop mods file.
 ```
 
 
-1. Open **Field intelligence**, confirm the server and terrain shown, then choose **Author**. Click a point on the calibrated map and choose **Hold zone** with the desired faction, radius, and duration. For a private discovery, turn on **Show private secret drafts** first.
+1. Open **Author** in the dashboard and confirm the server and terrain. Click or tap a point on the calibrated map and choose **Hold zone** with the desired faction, radius, and duration. For a private discovery, turn on **Show private secret drafts** first.
 2. Write the title and briefing or start with a local template suggestion. **Save** keeps a draft on this middleware. **Stage** targets the next matching game. **Activate** queues it for the confirmed live session.
 3. Wait for the game acknowledgement. **Queued** does not mean a task exists. **Active** is a game-reported hold zone, and **Armed · hidden** is a hidden discovery. Rejected placements show a reason such as invalid ground or an unsupported session. Leaving **Author** hides the private layer.
 
 ![Demo flow on Arland, from a selected hold-zone pin to a staged draft, a queued delivery, and a game-reported active objective](media/author-arland.gif)
 
-The animation uses simulated game reports so it can be reproduced without a live match or model credentials. The game decides whether placement succeeds. A server that does not report Dynamic World cannot activate a draft.
+The animation uses the earlier layout and simulated game reports. The game decides whether placement succeeds. A server that does not report Dynamic World cannot activate a draft.
 
 ## Give a reported group a waypoint
 
-In **Tracks**, select a currently reported Core-managed infantry group, choose **Move**, **Hold**, or **Patrol**, then click a map destination and review before sending. The dashboard won't offer map orders for vehicles or for a different match than the reported one. **Sent to game** is a dispatch receipt, not proof the squad reached the point. Use the next reports and game results to verify execution.
+1. Click a marker to inspect it. **Ctrl/Cmd-click** toggles markers in the selection, and **Shift-drag** adds everything inside a box. Use **Select area** on touch screens or **Select visible** for all tracks that pass the filters. Players, vehicles, and sites are inspectable but can't take squad orders.
+2. Drag a commandable group to stage **Move**, or right-click a map point to preview **Move**, **Hold**, or **Patrol**. **Set destination** opens the same controls without a mouse. You can tap the map, use its center, or type metric coordinates. With the map focused, **Shift+F10** opens the menu and **Esc** dismisses the current action.
+3. Review the game, eligible groups, and destination. **Confirm order** queues the reviewed batch for that live match only. A batch is limited to 12 available groups, and no orders are written by a preview or drag alone.
+
+The receipt distinguishes an accepted queue entry from **Sent to game**. The middleware sends up to four orders per game report and expires pending orders if reports go stale or the match changes. Dispatch does not verify that a squad moved or arrived. Use the next game report and in-match behavior to check that.
 
 ## Check a missing update
 
@@ -55,4 +55,4 @@ In **Tracks**, select a currently reported Core-managed infantry group, choose *
 - **Map or commands are stale.** Wait for the next authenticated report. Verify the middleware version from the deployment's `RELEASE.json`, not the server API's legacy interface version.
 - **Author is open but Activate is unavailable.** Check that Dynamic World is loaded on a supported stock scenario and that the current live terrain matches the selected map.
 
-The screenshots show isolated demo data, not a public server's players or configuration. [Media and basemap credits](media/ATTRIBUTION.md).
+[Media and basemap credits](media/ATTRIBUTION.md).

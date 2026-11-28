@@ -6,6 +6,7 @@ const {
   projectPosition,
   buildTracks,
   filterTracks,
+  clusterTracks,
   objectivesFrom,
   activityFrom,
   executionSummaryFrom,
@@ -13,6 +14,7 @@ const {
   isAllowedDashboardPath,
   freshness,
   formatTime,
+  normalizeHeading,
 } = require("../middleware/dashboard.js");
 
 test("projects east and north, not altitude, onto the north-up Everon image", () => {
@@ -59,6 +61,62 @@ test("plots the reported entity layers independently and skips unspawned players
   assert.equal(enemiesOnly.length, 1);
   assert.equal(enemiesOnly[0].id, "squad-3");
   assert.equal(filterTracks(tracks, new Set(["player"]), "flank").length, 0);
+});
+
+test("uses reported mobility, seat, speed and trail and de-duplicates typed vehicle rows", () => {
+  const tracks = buildTracks({
+    players: [
+      {player_id: 1, name: "Juniper", is_in_vehicle: true, vehicle_label: "M1025", vehicle_seat: "operator",
+        position: [2000, 40, 1900], position_trail: [[2000, 40, 1900], [1990, 40, 1900], [0, 0, 0]], velocity: [5, 0, 0]},
+      {player_id: 2, is_in_vehicle: false, vehicle_type: "UAZ", position: [2001, 40, 1901]},
+      {player_id: 3, position: [2002, 40, 1902]},
+    ],
+    enemy_units: [{unit_type: "vehicle", unit_id: "veh_2", position: [2000, 40, 1900]}],
+    vehicle_states: [{vehicle_id: "veh_2", vehicle_type: "M1025", position: [2000, 40, 1900]}],
+  }, 4096);
+  assert.deepEqual(tracks.map(track => track.kind), ["vehicle", "player", "player", "player"]);
+  assert.equal(tracks[1].mobility, "Mounted · M1025 · At controls");
+  assert.match(tracks[1].details, /18 km\/h/);
+  assert.deepEqual(tracks[1].trail.map(({x, y}) => [x, y]), [[2000, 2196], [1990, 2196]]);
+  assert.equal(tracks[2].name, "Player #2");
+  assert.equal(tracks[2].mobility, "On foot");
+  assert.equal(tracks[3].mobility, "Mount status unreported");
+  assert.deepEqual(filterTracks(tracks, null, "juniper", "mounted").map(track => track.name), ["Juniper"]);
+  assert.deepEqual(filterTracks(tracks, null, "", "foot").map(track => track.name), ["Player #2"]);
+});
+
+test("headings normalize clockwise from north and never infer a missing player bearing", () => {
+  assert.deepEqual([0, 90, 180, 270, 360, -90, -180, -360].map(normalizeHeading), [0, 90, 180, 270, 0, 270, 180, 0]);
+  assert.deepEqual([undefined, null, "90", NaN, Infinity].map(normalizeHeading), Array(5).fill(null));
+  const position = [2100, 20, 1900];
+  const tracks = buildTracks({
+    players: [{player_id: 1, position, heading: 0}, {player_id: 2, position}, {player_id: 3, position, heading: -90}],
+    vehicle_states: [{vehicle_id: "car", position, heading: 180}],
+  }, 4096);
+  assert.deepEqual(tracks.map(track => track.heading), [null, 0, null, 270]);
+});
+
+test("only living reported infantry groups can be candidates for game orders", () => {
+  const units = [
+    ["eligible", "infantry_squad", 3, 1],
+    ["eliminated", "infantry_squad", 0, 1],
+    ["no-health", "infantry_squad", 3, 0],
+    ["veh_sample", "infantry_squad", 3, 1],
+    ["has spaces", "infantry_squad", 3, 1],
+    ["misc", "infantry", 3, 1],
+  ];
+  const tracks = buildTracks({friendly_units: units.map(([unit_id, unit_type, strength, health_pct]) => (
+    {unit_id, unit_type, strength, health_pct, position: [2300, 65, 1900]}
+  ))}, 4096);
+  assert.deepEqual(tracks.filter(track => track.group).map(track => track.group), ["eligible"]);
+});
+
+test("density overview separates selected markers without losing any named tracks", () => {
+  const tracks = buildTracks({players: Array.from({length: 128}, (_, index) => ({
+    player_id: index + 1, name: "Player " + (index + 1), position: [1280, 20, 4900],
+  }))});
+  assert.equal(clusterTracks(tracks, 10)[0].members.length, 128);
+  assert.deepEqual(clusterTracks(tracks, 10, key => key === tracks[0].key).map(cell => cell.members.length), [1, 127]);
 });
 
 test("formats readable objectives, execution evidence, and distinguishes queued requests from decisions", () => {
@@ -113,11 +171,21 @@ test("resolves terrain per selected game and enforces strict client dashboard pa
   assert.equal(relief.basemap, "arland");
   assert.equal(relief.size_m, 4096);
   assert.equal(relief.grid_step_m, 500);
+  assert.equal(terrainConfigFor({terrain: everon}, "auto", "", "arland").basemap, "arland");
+  assert.equal(terrainConfigFor({terrain: everon}, "grid-12800").id, "everon");
+  assert.equal(terrainConfigFor({terrain: everon}, "grid-12800", "", "arland").id, "grid");
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/snapshot"), true);
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/data/health"), true);
   assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/manual-command"), true);
   assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/chat"), true);
   assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/reset"), true);
+  assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/maps"), true);
+  for (const view of ["content", "secrets", "intel"]) {
+    assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/field/" + view), true);
+  }
+  for (const action of ["drafts", "action", "suggest", "orders"]) {
+    assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/field/" + action), true);
+  }
 
   for (const [method, badPath] of [
     ["GET", "/api/dashboard/games/../arland/snapshot"],
@@ -125,6 +193,11 @@ test("resolves terrain per selected game and enforces strict client dashboard pa
     ["GET", "/api/dashboard/games/arland/manual-command"],
     ["POST", "/api/dashboard/games/arland/data/health"],
     ["POST", "/api/dashboard/games/arland/rcon"],
+    ["POST", "/api/dashboard/intel/orders"],
+    ["POST", "/api/dashboard/games/arland/field/secrets"],
+    ["GET", "/api/dashboard/games/arland/field/orders"],
+    ["POST", "/api/dashboard/games/../field/orders"],
+    ["POST", "/api/dashboard/games/arland/field/orders?game=everon"],
     ["GET", "http://169.254.169.254/latest/meta-data"],
   ]) {
     assert.equal(isAllowedDashboardPath(method, badPath), false, `${method} ${badPath}`);

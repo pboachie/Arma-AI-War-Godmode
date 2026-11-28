@@ -86,7 +86,7 @@ recent command results, and tactic outcomes separated from planned intent), and
 recent operational activity. **Chat** sends advisory-only questions to the
 currently selected server's configured model without issuing game orders.
 
-Use **Field intelligence** from the selected server to open its live feed, named or mounted tracks, and optional Dynamic World authoring. The same hub key unlocks the separate view. It binds authoring, map orders, and other controls to that server. Unrevealed discoveries are excluded from the ordinary report and only appear in the admin's opt-in secrets layer. [Authoring and order status guide](DASHBOARD.md#author-a-dynamic-world-objective)
+Use **Tracks** and **Author** inside the same unlocked dashboard. The map and its batch orders, authoring, and other controls are scoped to the selected game. Update both the hub and its peers to a middleware release that supports batch orders. Unrevealed discoveries are excluded from the ordinary report and appear only in the admin's opt-in secrets layer. [Authoring and order status guide](DASHBOARD.md#author-a-dynamic-world-objective)
 
 The page refreshes the selected server every 10 seconds and polls the fleet
 every 15 seconds. After 75 seconds without a fresh SITREP, markers are labeled

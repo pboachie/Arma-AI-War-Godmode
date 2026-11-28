@@ -4,9 +4,7 @@ AI War is an experimental game-master addon for fictional matches in Arma Reforg
 
 This repository supplies the self-hostable FastAPI middleware, dashboard, and dedicated-server configuration tooling. The game addons are distributed separately through Bohemia's Workshop. Starting the middleware does not install or run the game. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9) · [AI War – Everon](https://reforger.armaplatform.com/workshop/B161D59D617A4AF5) · [AI War – Relay Rush](https://reforger.armaplatform.com/workshop/6D046F86C198E7AB) · [AI War – Dynamic World](https://reforger.armaplatform.com/workshop/144133450A9678A7)
 
-![AI War Field Intelligence on Everon, with a selected mounted player, vehicle and seat details, and a movement trail](docs/media/field-intelligence-everon.jpg)
-
-The screenshot uses a demo match. [See the dashboard walkthrough, mobile view, and animated objective demo](docs/DASHBOARD.md).
+[See the dashboard walkthrough, mobile controls, and animated objective demo](docs/DASHBOARD.md).
 
 ## Start the middleware on a Linux VPS
 
@@ -47,7 +45,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 your-user@y
 
 Open `http://127.0.0.1:18080/dashboard` on that workstation. The dashboard's protected API calls use `X-API-Key` with the admin key (`GODMODE_API_KEY`). Retrieve that value from `middleware/.env` on the VPS in a private editor and enter it in the dashboard on a trusted workstation. Do not put it in a URL, shell command, addon, or support message.
 
-Pick a server in **Fleet** to see its own reports, map, AI decisions, and controls. **Field intelligence** opens that server's searchable track view with player names, vehicle details, and movement trails where the game reports them. On a compatible Dynamic World match, **Author** places hold zones or hidden discoveries before or during a game. These controls do not require a model.
+Pick a server in **Fleet** to see its reports, tactical map, AI decisions, chat, and controls in one unlocked dashboard. Use **Tracks** to inspect reported players and vehicles, including seats and movement trails when available. Shift-drag to select an area, drag a commandable squad to prepare a Move order, or right-click to preview Move, Hold, or Patrol for multiple squads. Confirm from the map before any order is queued.
+
+Use **Author** on the same page to place and manage Dynamic World hold zones or hidden discoveries. Live placement needs a compatible match. Map orders and authoring do not require a model. Bookmarks under `/dashboard/field-intelligence` open the same dashboard and preserve the selected game.
 
 When managing multiple isolated Arma servers, configure `GODMODE_GAMES_FILE` (or `GODMODE_GAMES_JSON`) on the
 hub middleware to switch servers, inspect fleet health, view Everon satellite or Arland relief maps, and issue per-game broadcast, weather, and time controls. Other terrains can use a metric grid. [Dashboard walkthrough](docs/DASHBOARD.md) · [Fleet configuration](docs/OPERATIONS.md#multi-server-fleet-mode)

@@ -1,6 +1,6 @@
 "use strict";
 /**
- * Isolated headless browser E2E runner for the multi-game tactical dashboard.
+ * Isolated headless browser E2E runner for the universal tactical dashboard.
  *
  * Launches two real isolated middleware fixture processes (Everon hub + Arland peer)
  * plus a real headless Chromium/Edge browser driven via Chrome DevTools Protocol
@@ -8,8 +8,11 @@
  *
  * Verifies:
  *  - Unlock, CSP/console cleanliness, Everon satellite + APL-SA attribution
- *  - Track inspection and layer/search filtering
- *  - Switching to Arland -> 4.1 km metric grid fallback (no Everon imagery/labels)
+ *  - Legacy bookmark redirect, track inspection and mounted-player trails
+ *  - Switching to Arland relief, color/grid modes, and mismatched map gating
+ *  - Box/multi-select, context previews, squad dragging, explicit batch confirmation
+ *  - Dynamic World authoring and private draft opt-in on the same unlocked page
+ *  - A touch-only path for area selection and order previews
  *  - Per-game write isolation (Arland weather + broadcast never leak to Everon)
  *  - Fleet overview isolation (live Everon, live Arland, offline peer, misconfigured entry)
  *  - Late-reply race protection when rapidly switching games
@@ -33,6 +36,10 @@ const HUB_ADMIN = "e2e_hub_admin_key_" + "a".repeat(32);
 const HUB_GAME = "e2e_hub_game_key_" + "g".repeat(32);
 const PEER_ADMIN = "e2e_peer_admin_key_" + "b".repeat(32);
 const PEER_GAME = "e2e_peer_game_key_" + "h".repeat(32);
+const ARLAND_SCOPE = {
+  version: 1, session_id: "arland-e2e", terrain_id: "arland", scenario_id: "conflict",
+  bounds: {min_x: 0, min_z: 0, max_x: 4096, max_z: 4096}, revision: 0, nodes: [],
+};
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -130,6 +137,35 @@ class CDPClient {
   }
 }
 
+function worldToClient(cdp, x, z) {
+  return cdp.eval("(() => {"
+    + "const svg = document.getElementById('battle-map');"
+    + "const point = new DOMPoint(" + x + ",4096-" + z + ").matrixTransform(svg.getScreenCTM());"
+    + "return [point.x, point.y];"
+    + "})()");
+}
+
+async function mouse(cdp, type, [x, y], {button = "left", modifiers = 0, buttons} = {}) {
+  return cdp.send("Input.dispatchMouseEvent", {
+    type, x, y, modifiers, button: type === "mouseMoved" ? "none" : button,
+    buttons: buttons ?? (type === "mousePressed" ? button === "right" ? 2 : 1 : 0),
+    clickCount: type === "mouseMoved" ? 0 : 1,
+  });
+}
+
+async function dragMap(cdp, from, to, modifiers = 0) {
+  await mouse(cdp, "mouseMoved", from, {modifiers});
+  await mouse(cdp, "mousePressed", from, {modifiers});
+  await mouse(cdp, "mouseMoved", to, {buttons: 1, modifiers});
+  await mouse(cdp, "mouseReleased", to, {modifiers});
+}
+
+function touch(cdp, type, point) {
+  return cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: point ? [{x: point[0], y: point[1], id: 1}] : [],
+  });
+}
+
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "arma-e2e-"));
   const procs = [];
@@ -165,7 +201,7 @@ async function main() {
           base_url: `http://127.0.0.1:${peerPort}`,
           admin_api_key_file: peerKeyFile,
           scenario: "AI War - Arland",
-          terrain: {id: "arland", name: "Arland", size_m: 4096, basemap: "grid", grid_step_m: 500},
+          terrain: "arland",
           max_players: 16,
         },
         {
@@ -204,6 +240,9 @@ async function main() {
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
+      // A stopped pipe reader can block Hypercorn when proxy requests are logged.
+      child.stdout.resume();
+      child.stderr.resume();
       procs.push(child);
       return child;
     };
@@ -222,6 +261,17 @@ async function main() {
       waitForHttp(`http://127.0.0.1:${peerPort}/health`),
       waitForHttp(`http://127.0.0.1:${hubPort}/health`),
     ]);
+    const hubOrigin = "http://127.0.0.1:" + hubPort;
+    const peerOrigin = "http://127.0.0.1:" + peerPort;
+    const legacyPath = "/dashboard/field-intelligence?game=arland&ignored=fixture";
+    const legacy = await fetch(hubOrigin + legacyPath, {redirect: "manual"});
+    assert.ok([301, 302, 307, 308].includes(legacy.status), "Legacy page should redirect");
+    assert.equal(new URL(legacy.headers.get("location"), hubOrigin + legacyPath).href, hubOrigin + "/dashboard?game=arland");
+    const intel = async (origin, adminKey) => {
+      const r = await fetch(origin + "/api/dashboard/intel", {headers: {"X-API-Key": adminKey}});
+      assert.equal(r.status, 200);
+      return r.json();
+    };
 
     // Seed distinct live SITREPs on Everon and Arland
     const seed = async (port, gameKey, body) => {
@@ -230,7 +280,8 @@ async function main() {
         headers: {"X-API-Key": gameKey, "Content-Type": "application/json"},
         body: JSON.stringify(body),
       });
-      assert.equal(r.status, 200);
+      assert.equal(r.status, 200, await r.clone().text());
+      return r.json();
     };
 
     await seed(hubPort, HUB_GAME, {
@@ -243,7 +294,10 @@ async function main() {
       time_of_day: 10.25,
       objective: "Hold Montignac | Secure Lamentin Harbour",
       commands_executed: 14,
-      players: [{player_id: 1, name: "Alpha-Actual", position: [4893, 30, 11801], health_pct: 0.92, heading: 85}],
+      players: [
+        {player_id: 1, name: "Alpha-Actual", position: [4893, 30, 11801], health_pct: 0.92, heading: 85},
+        {player_id: 2, name: "No bearing reported", position: [4300, 21, 10800]},
+      ],
       friendly_units: [{unit_id: "blu-1", position: [4800, 28, 11600], faction: "US", strength: 4, current_order: "defend"}],
       enemy_units: [{unit_id: "opfor-1", position: [5137, 44, 4010], faction: "USSR", strength: 6, current_order: "attack", is_engaging: true}],
       vehicle_states: [{vehicle_id: "veh-1", position: [5000, 35, 7000], vehicle_type: "btr70", faction: "USSR", health_pct: 0.8}],
@@ -252,7 +306,7 @@ async function main() {
       command_results: [{command_id: "c1", unit_id: "opfor-1", command_type: "attack", status: "succeeded", detail: "Engaging"}],
     });
 
-    await seed(peerPort, PEER_GAME, {
+    const peerReport = {
       mission_id: "arland-live",
       mission_name: "Arland Operations",
       player_count: 2,
@@ -262,12 +316,27 @@ async function main() {
       time_of_day: 16.5,
       objective: "Capture Arleville | Defend Military Training Area",
       commands_executed: 6,
-      players: [{player_id: 9, name: "Bravo-Lead", position: [2048, 22, 1800], health_pct: 0.78, heading: 210}],
-      friendly_units: [{unit_id: "ar-blu-1", position: [1950, 19, 1700], faction: "US", strength: 3, current_order: "patrol"}],
-      enemy_units: [{unit_id: "ar-red-1", position: [2500, 31, 2200], faction: "USSR", strength: 5, current_order: "overwatch"}],
+      players: [{player_id: 9, name: "Bravo-Lead", position: [2048, 22, 1800], health_pct: 0.78, heading: 210,
+        is_in_vehicle: true, vehicle_label: "M1025", vehicle_seat: "operator",
+        position_trail: [[2048, 22, 1800], [2035, 21, 1820]]}],
+      friendly_units: [{unit_id: "ar-blu-1", unit_type: "infantry_squad", position: [1950, 19, 1700],
+        faction: "US", strength: 3, health_pct: 1, current_order: "patrol"}],
+      enemy_units: [{unit_id: "ar-red-1", unit_type: "infantry_squad", position: [2500, 31, 2200],
+        faction: "USSR", strength: 5, health_pct: 1, current_order: "overwatch"}],
       recent_events: ["player_connected:9", "contact_spotted:ar-red-1"],
       command_results: [{command_id: "a1", unit_id: "ar-red-1", command_type: "overwatch", status: "succeeded"}],
+      dynamic_world: ARLAND_SCOPE,
+    };
+    await seed(peerPort, PEER_GAME, peerReport);
+    const privateTitle = "Private fixture cache";
+    const secret = await fetch(peerOrigin + "/api/dashboard/content/drafts", {
+      method: "POST", headers: {"X-API-Key": PEER_ADMIN, "Content-Type": "application/json"},
+      body: JSON.stringify({terrain_id: "arland", node: {
+        kind: "hidden_discovery", x: 2506.8, z: 2267.2, faction: "US", title: privateTitle,
+        briefing: "Private fixture only", radius_m: 10, duration_s: 6, timeout_s: 900,
+      }}),
     });
+    assert.equal(secret.status, 200, await secret.text());
 
     // Launch headless Chromium/Edge with isolated profile
     const browserPath = findBrowser();
@@ -293,15 +362,27 @@ async function main() {
 
     const consoleErrors = [];
     const pageErrors = [];
+    const refreshResponses = [];
     cdp.on("Runtime.consoleAPICalled", p => {
       if (p.type === "error") consoleErrors.push(JSON.stringify(p.args));
     });
     cdp.on("Runtime.exceptionThrown", p => {
-      pageErrors.push(p.exceptionDetails?.text || "exception");
+      pageErrors.push(p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || "exception");
     });
 
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
+    await cdp.send("Log.enable");
+    await cdp.send("Network.enable");
+    cdp.on("Network.responseReceived", ({response}) => {
+      const route = new URL(response.url).pathname;
+      if (/\/games\/arland\/(snapshot|field\/intel)$/.test(route)) {
+        refreshResponses.push([route, response.status]);
+      }
+    });
+    cdp.on("Log.entryAdded", ({entry}) => {
+      if (entry.source === "security" && entry.level === "error") consoleErrors.push(entry.text);
+    });
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
     });
@@ -335,6 +416,8 @@ async function main() {
     assert.ok(everonCheck.markerCount >= 4, "Expected Everon tracks plotted");
     assert.equal(everonCheck.overflowX, false, "Desktop should have no horizontal overflow");
     assert.deepEqual(everonCheck.tabs, ["everon", "arland", "offline-ops", "bad-target"]);
+    await cdp.waitUntil("document.querySelector('#heading-layer .player-heading')?.getAttribute('transform').endsWith('rotate(85)')", "reported player bearing is displayed");
+    assert.equal(await cdp.eval("document.querySelectorAll('#heading-layer .player-heading').length"), 1, "no cone for the player with no reported heading");
 
     // Click enemy marker on map -> Unit Inspector opens with truthful details
     await cdp.eval(`document.querySelector('#marker-layer [data-track^="enemy:"]').dispatchEvent(new MouseEvent('click', {bubbles: true}))`);
@@ -345,25 +428,134 @@ async function main() {
     assert.match(inspectorText, /attack/i);
     assert.match(inspectorText, /6 units/);
 
-    // Switch to Arland -> calibrated 4096m metric grid fallback (no Everon imagery or credit)
+    // The same unlocked document switches to Arland's calibrated relief.
     await cdp.eval(`document.querySelector('#game-tabs [data-game-id="arland"]').click()`);
     await cdp.waitUntil("document.getElementById('kpi-players').textContent.includes('2 / 16')", "Arland KPI loaded");
+    await cdp.waitUntil("document.getElementById('basemap').getAttribute('href')?.startsWith('blob:') && document.querySelectorAll('#marker-layer [data-track]').length === 3", "Arland relief and tracks");
     const arlandCheck = await cdp.eval(`(() => ({
       title: document.getElementById('header-title').textContent,
-      basemapHref: document.getElementById('basemap').getAttribute('href'),
+      color: document.getElementById('basemap').getAttribute('filter'),
+      arlandCreditHidden: document.getElementById('arland-credit').hidden,
       gridCanvasHidden: document.getElementById('grid-canvas').hidden,
       everonCreditHidden: document.getElementById('everon-credit').hidden,
-      gridCredit: document.getElementById('grid-credit').textContent,
       objectives: document.getElementById('objectives').textContent,
-      markers: document.querySelectorAll('#marker-layer [data-track]').length,
+      selectedGame: new URL(location.href).searchParams.get('game'),
+      unlockHidden: document.getElementById('unlock-panel').hidden,
     }))()`);
     assert.equal(arlandCheck.title, "Arland Conflict");
-    assert.equal(arlandCheck.basemapHref, null);
-    assert.equal(arlandCheck.gridCanvasHidden, false);
+    assert.equal(arlandCheck.color, "url(#arland-color)");
+    assert.equal(arlandCheck.arlandCreditHidden, false);
+    assert.equal(arlandCheck.gridCanvasHidden, true);
     assert.equal(arlandCheck.everonCreditHidden, true);
-    assert.match(arlandCheck.gridCredit, /4096 m/);
+    assert.equal(arlandCheck.selectedGame, "arland");
+    assert.equal(arlandCheck.unlockHidden, true);
     assert.match(arlandCheck.objectives, /Capture Arleville/);
-    assert.equal(arlandCheck.markers, 3);
+    await cdp.waitUntil("document.getElementById('place-layer').textContent.includes('Signal Hill')", "Arland registry landmarks");
+    await cdp.eval("document.getElementById('map-appearance').value = 'muted'; document.getElementById('map-appearance').dispatchEvent(new Event('change'))");
+    assert.equal(await cdp.eval("document.getElementById('basemap').hasAttribute('filter')"), false);
+
+    const setTerrain = mode => cdp.eval("(() => { const el = document.getElementById('terrain');"
+      + "el.value = " + JSON.stringify(mode) + "; el.dispatchEvent(new Event('change')); })()");
+    await setTerrain("everon");
+    await cdp.waitUntil("!document.getElementById('map-match-warning').hidden", "mismatched terrain warning");
+    await cdp.eval("document.getElementById('tm-destination').click()");
+    assert.equal(await cdp.eval("document.getElementById('tm-confirm').disabled"), true);
+    await cdp.eval("document.getElementById('tm-cancel').click()");
+    assert.equal(await cdp.eval("document.querySelectorAll('#marker-layer [data-track]').length"), 0);
+    await setTerrain("grid-4096");
+    await cdp.waitUntil("!document.getElementById('grid-canvas').hidden && document.querySelectorAll('#marker-layer [data-track]').length === 3", "correctly sized Arland grid");
+    assert.match(await cdp.eval("document.getElementById('grid-credit').textContent"), /4096 m/);
+    await setTerrain("auto");
+    await cdp.waitUntil("document.getElementById('basemap').getAttribute('href')?.startsWith('blob:') && document.querySelectorAll('#marker-layer [data-track]').length === 3", "Arland relief restored");
+
+    await cdp.eval(`document.querySelector('#marker-layer [data-track^="player:"]').dispatchEvent(new MouseEvent('click', {bubbles: true}))`);
+    const mounted = await cdp.eval("document.getElementById('inspector-body').textContent");
+    assert.match(mounted, /Mounted.*M1025.*At controls/);
+    await cdp.waitUntil("Boolean(document.querySelector('#trail-layer polyline'))", "reported player trail");
+    assert.match(await cdp.eval("document.querySelector('.player-heading').getAttribute('transform')"), /rotate\(210\)$/);
+    await cdp.eval("document.getElementById('show-heading').click()");
+    await cdp.waitUntil("!document.querySelector('.player-heading')", "player heading layer can be hidden");
+    await cdp.eval("document.getElementById('show-heading').click()");
+    await cdp.waitUntil("Boolean(document.querySelector('.player-heading'))", "player heading layer can be restored");
+    await cdp.eval(`document.querySelector('#marker-layer [data-track^="enemy:"]').dispatchEvent(new MouseEvent('click', {bubbles: true, ctrlKey: true}))`);
+    await cdp.waitUntil("document.querySelectorAll('#marker-layer [data-selected=true]').length === 2", "Ctrl-click adds a track");
+    await cdp.eval("document.getElementById('tm-clear').click(); window.scrollTo(0,0);");
+
+    const selectArlandTracks = async () => {
+      await dragMap(cdp, await worldToClient(cdp, 1820, 2360), await worldToClient(cdp, 2610, 1580), 8); // Shift
+      await cdp.waitUntil("document.querySelectorAll('#marker-layer [data-selected=true]').length === 3", "box selects both groups and the player");
+      await cdp.waitUntil("document.getElementById('tm-summary').textContent.includes('2 commandable')", "two eligible game groups");
+    };
+    await selectArlandTracks();
+    const target = await worldToClient(cdp, 2690, 1600);
+    await mouse(cdp, "mousePressed", target, {button: "right"});
+    await mouse(cdp, "mouseReleased", target, {button: "right"});
+    await cdp.waitUntil("!document.getElementById('tm-menu').hidden", "right-click menu");
+    await cdp.eval("Array.from(document.querySelectorAll('#tm-menu button')).find(b => b.textContent.startsWith('Preview Patrol')).click()");
+    assert.match(await cdp.eval("document.getElementById('tm-review').textContent"), /Patrol.*Arland Conflict.*2 eligible groups/i);
+    assert.equal((await intel(peerOrigin, PEER_ADMIN)).orders.length, 0, "Preview must not make an order");
+    await cdp.eval(`document.querySelector('#game-tabs [data-game-id="everon"]').click()`);
+    await cdp.waitUntil("document.getElementById('kpi-players').textContent.includes('3 / 24')", "switched away with preview open");
+    assert.equal(await cdp.eval("document.getElementById('tm-order').hidden"), true);
+    assert.equal((await intel(peerOrigin, PEER_ADMIN)).orders.length, 0, "Switching games must discard an unconfirmed order");
+    await cdp.eval(`document.querySelector('#game-tabs [data-game-id="arland"]').click(); window.scrollTo(0,0);`);
+    await cdp.waitUntil("document.querySelectorAll('#marker-layer [data-track]').length === 3", "returned to Arland");
+    await selectArlandTracks();
+
+    await dragMap(cdp, await worldToClient(cdp, 1950, 1700), await worldToClient(cdp, 2680, 1510));
+    await cdp.waitUntil("!document.getElementById('tm-order').hidden && !document.getElementById('tm-confirm').disabled", "drag creates a ready Move preview");
+    assert.match(await cdp.eval("document.getElementById('tm-review').textContent"), /Move.*Arland Conflict.*2 eligible groups/i);
+    assert.equal((await intel(peerOrigin, PEER_ADMIN)).orders.length, 0, "Dragging must not send orders");
+    await cdp.eval("document.getElementById('tm-confirm').click()");
+    await cdp.waitUntil("document.getElementById('tm-status').textContent.includes('accepted 2 orders')", "explicit batch confirmation received");
+    const queued = (await intel(peerOrigin, PEER_ADMIN)).orders;
+    assert.deepEqual(queued.map(o => o.group_id).sort(), ["ar-blu-1", "ar-red-1"]);
+    assert.ok(queued.every(o => o.state === "queued" && o.order === "move"
+      && Math.abs(o.x - 2680) < 5 && Math.abs(o.z - 1510) < 5));
+    assert.deepEqual((await intel(hubOrigin, HUB_ADMIN)).orders, [], "Arland batch must not hit Everon");
+    const dispatched = await seed(peerPort, PEER_GAME, {
+      ...peerReport, players: [{...peerReport.players[0], heading: -90}],
+    });
+    assert.deepEqual(dispatched.commands.map(command => command.unit_id).sort(), ["ar-blu-1", "ar-red-1"]);
+    assert.ok((await intel(peerOrigin, PEER_ADMIN)).orders.every(row => row.state === "dispatched"));
+    await cdp.waitUntil("(() => {const b = document.getElementById('refresh'); if (b.disabled) return false; b.click(); return true;})()", "refresh submitted after the game report");
+    try {
+      await cdp.waitUntil("document.getElementById('tm-receipts').textContent.includes('Sent to game')", "game dispatch receipt (not arrival)", 15000);
+    } catch (error) {
+      const scoped = await fetch(hubOrigin + "/api/dashboard/games/arland/field/intel", {headers: {"X-API-Key": HUB_ADMIN}});
+      const dashboard = await cdp.eval("Object.fromEntries(['status', 'freshness-text', 'tm-status', 'tm-summary', 'tm-receipts'].map(id => [id, document.getElementById(id).textContent]))");
+      throw new Error(error.message + " " + JSON.stringify({
+        dashboard, consoleErrors, pageErrors, refreshResponses, scopedStatus: scoped.status, intel: await scoped.json(),
+      }), {cause: error});
+    }
+    await cdp.waitUntil("document.querySelector('.player-heading')?.getAttribute('transform').endsWith('rotate(270)')", "next game report rotates the cone toward west");
+
+    // Authoring reuses the unlocked fleet session and the same calibrated map.
+    await cdp.eval(`document.querySelector('[data-side-view="author"]').click(); window.scrollTo(0,0);`);
+    await cdp.waitUntil("!document.getElementById('author-fields').disabled", "Author is ready on the current game");
+    assert.match(await cdp.eval("document.getElementById('author-write-game').textContent"), /Arland Conflict/);
+    assert.doesNotMatch(await cdp.eval("document.getElementById('draft-list').textContent"), /Private fixture cache/);
+    const pin = await worldToClient(cdp, 2680, 2300);
+    await mouse(cdp, "mousePressed", pin);
+    await mouse(cdp, "mouseReleased", pin);
+    const east = await cdp.eval("document.getElementById('draft-x').valueAsNumber");
+    assert.ok(Math.abs(east - 2680) < 5, "Map click must place the author draft in world meters");
+    await cdp.eval(`(() => {
+      const title = document.getElementById('draft-title');
+      title.value = 'Universal dashboard hold';
+      title.dispatchEvent(new Event('input', {bubbles: true}));
+      document.getElementById('author-form').requestSubmit();
+    })()`);
+    await cdp.waitUntil("document.getElementById('draft-list').textContent.includes('Universal dashboard hold')", "Author saves on Arland");
+    const contents = async (origin, key) => (await fetch(origin + "/api/dashboard/content", {headers: {"X-API-Key": key}})).json();
+    assert.equal((await contents(peerOrigin, PEER_ADMIN)).drafts[0].node.title, "Universal dashboard hold");
+    assert.equal((await contents(hubOrigin, HUB_ADMIN)).drafts.length, 0, "Author draft must not hit Everon");
+    await cdp.eval("document.getElementById('show-secrets').click()");
+    await cdp.waitUntil("document.getElementById('draft-list').textContent.includes('Private fixture cache')", "explicit private opt-in");
+    await cdp.eval(`document.querySelector('[data-side-view="situation"]').click()`);
+    assert.equal(await cdp.eval("document.getElementById('show-secrets').checked"), false);
+    assert.doesNotMatch(await cdp.eval("document.getElementById('console').textContent"), /Private fixture cache/);
+    assert.equal(await cdp.eval("document.getElementById('author-layer').childElementCount"), 0);
 
     // Issue weather + broadcast writes on Arland and verify isolation on backends
     await cdp.eval(`document.querySelector('[data-side-view="controls"]').click()`);
@@ -483,6 +675,22 @@ async function main() {
       assert.ok(mapMode.navBtnHeight >= 44, `Mobile nav targets must be touch-safe >=44px (got ${mapMode.navBtnHeight})`);
       assert.equal(mapMode.overflowX, false, `Map view overflowed horizontally at ${w}px`);
 
+      if (w === 360) {
+        await cdp.send("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 1});
+        await cdp.eval("document.getElementById('tm-clear').click(); document.getElementById('tm-area').click()");
+        await touch(cdp, "touchStart", await worldToClient(cdp, 1820, 2360));
+        await touch(cdp, "touchMove", await worldToClient(cdp, 2610, 1580));
+        await touch(cdp, "touchEnd");
+        await cdp.waitUntil("document.querySelectorAll('#marker-layer [data-selected=true]').length === 3", "phone selects an area by touch");
+        await cdp.eval("document.getElementById('tm-destination').click()");
+        await touch(cdp, "touchStart", await worldToClient(cdp, 2680, 1510));
+        await touch(cdp, "touchEnd");
+        await cdp.waitUntil("!document.getElementById('tm-confirm').disabled", "phone stages a destination by touch");
+        await cdp.eval("document.getElementById('tm-cancel').click()");
+        assert.equal((await intel(peerOrigin, PEER_ADMIN)).orders.length, 2, "Canceling the phone preview must not send new orders");
+        await cdp.send("Emulation.setTouchEmulationEnabled", {enabled: false});
+      }
+
       // Verify switching server via mobile <select> works cleanly
       await cdp.eval(`(() => {
         const sel = document.getElementById('game-select');
@@ -491,7 +699,7 @@ async function main() {
       })()`);
       await cdp.waitUntil("document.getElementById('header-title').textContent === 'Everon Operations'", `mobile switch to Everon at ${w}px`);
 
-      for (const tab of ["fleet", "situation", "operations", "controls"]) {
+      for (const tab of ["fleet", "situation", "operations", "author", "controls"]) {
         const res = await cdp.eval(`(() => {
           document.querySelector('[data-mobile-view="${tab}"]').click();
           return {
@@ -500,11 +708,16 @@ async function main() {
             scrollWidth: document.documentElement.scrollWidth,
             innerWidth: window.innerWidth,
             chatVisible: !document.getElementById('view-chat').hidden,
+            authorVisible: !document.getElementById('view-author').hidden,
+            mapVisible: !document.getElementById('map-column').classList.contains('mobile-hidden'),
           };
         })()`);
         assert.equal(res.overflowX, false, `${tab} view overflowed at ${w}px (${res.scrollWidth} > ${res.innerWidth})`);
         if (tab === "controls") {
           assert.equal(res.chatVisible, true, "Advisory chat should be accessible in mobile Controls view");
+        }
+        if (tab === "author") {
+          assert.equal(res.authorVisible && res.mapVisible, true, "Author must retain the map on a phone");
         }
       }
     }

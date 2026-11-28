@@ -1,0 +1,37 @@
+<section class="panel stack" aria-labelledby="author-heading">
+  <div class="bar"><h2 id="author-heading">Dynamic World</h2><button id="new-draft" type="button" disabled>New draft</button></div>
+  <p id="author-write-game" class="author-write-game" role="status">No write target.</p>
+  <p id="author-context" class="meta">Select a game and terrain to start a draft.</p>
+  <label class="private-layer"><input id="show-secrets" type="checkbox" autocomplete="off"> Show private secret drafts</label>
+  <form id="author-form" class="stack" autocomplete="off">
+    <fieldset id="author-fields" class="stack author-form" disabled>
+      <div class="author-fields">
+        <label>Template
+          <select id="draft-kind"><option value="hold_zone">Hold zone</option><option id="secret-kind" value="hidden_discovery" disabled>Hidden discovery</option></select>
+        </label>
+        <label>Faction<select id="draft-faction"><option value="US">US</option><option value="USSR">USSR</option></select></label>
+      </div>
+      <label>Title<input id="draft-title" type="text" maxlength="100" required></label>
+      <label>Briefing or discovery text<textarea id="draft-briefing" rows="3" maxlength="300"></textarea></label>
+      <div class="author-fields">
+        <label>East (m)<input id="draft-x" type="number" step="any" required></label>
+        <label>North (m)<input id="draft-z" type="number" step="any" required></label>
+        <label>Radius (m)<input id="draft-radius" type="number" min="5" max="100" step="any" required></label>
+        <label>Hold or dwell (s)<input id="draft-duration" type="number" min="2" max="300" required></label>
+        <label>Time limit (s)<input id="draft-timeout" type="number" min="30" max="3600" required></label>
+      </div>
+      <p class="meta">Place the pin by clicking the map, typing coordinates, or pressing Enter on the focused map to use its center.</p>
+      <div class="actions">
+        <button id="save-draft" type="submit" class="primary">Save draft</button>
+        <button id="suggest-draft" type="button" disabled>Suggest at pin</button>
+      </div>
+    </fieldset>
+  </form>
+  <div id="author-actions" class="actions"></div>
+  <p id="author-status" class="status" role="status"></p>
+</section>
+<section class="panel" aria-labelledby="draft-list-heading">
+  <h2 id="draft-list-heading">Drafts on this terrain</h2>
+  <p id="draft-empty" class="meta">No visible drafts yet.</p>
+  <ul id="draft-list" class="scroll-list"></ul>
+</section>

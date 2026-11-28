@@ -15,8 +15,10 @@ WORKDIR /app
 # Keep the non-root reader independent of the operator's checkout umask.
 COPY --chmod=0444 server.py agents.py scaling_engine.py tactical_objectives.py auth.py game_registry.py \
      dashboard.html server_integration.py server_manager.py rcon_client.py a2s_client.py side_operations.py ./
-COPY --chmod=0444 dashboard.js field-intelligence.html field-intelligence.js dynamic_world.py intel_orders.py \
+COPY --chmod=0444 dashboard.js dynamic_world.py intel_orders.py \
      terrain_maps.py everon-map.jpg everon-map.NOTICE.md arland-map.png arland-map.NOTICE.md ./
+COPY --chmod=0444 tactical-map.html tactical-map.css tactical-map.js \
+     dashboard-author.html dashboard-author.css dashboard-author.js ./
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

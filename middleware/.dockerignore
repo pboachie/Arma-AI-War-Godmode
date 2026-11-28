@@ -19,7 +19,11 @@
 !arland-map.NOTICE.md
 !arland-map.png
 !dynamic_world.py
-!field-intelligence.html
-!field-intelligence.js
+!tactical-map.html
+!tactical-map.css
+!tactical-map.js
+!dashboard-author.html
+!dashboard-author.css
+!dashboard-author.js
 !intel_orders.py
 !terrain_maps.py

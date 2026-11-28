@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 from dynamic_world import ContentError, DraftAction, DraftSave, DraftSuggestion, DynamicWorld, DynamicWorldReport, suggest_draft
-from intel_orders import IntelOrders, MapOrder
+from intel_orders import IntelOrders, MapOrder, MapOrders
 from side_operations import (
     SIDE_OPERATION_PROMPT,
     SideOperationDecision,
@@ -70,7 +70,7 @@ from agents import AgentOrchestrator, create_orchestrator
 
 from fastapi import FastAPI, Request, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from auth import APIKeyMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
 from game_registry import (
@@ -701,7 +701,8 @@ class SitrepPlayer(SitrepModel):
     weapon: str = ""
     vehicle: str = ""
     velocity: list = Field(default_factory=lambda: [0, 0, 0])
-    heading: float = Field(default=0.0, ge=-360.0, le=360.0)
+    # Zero is a reported north bearing, not a substitute for absent telemetry.
+    heading: float | None = Field(default=None, ge=-360.0, le=360.0)
     position_trail: list[list] = Field(default_factory=list)
 
     model_config = {"populate_by_name": True}
@@ -7625,15 +7626,32 @@ def _parse_game_master_body(raw_body: bytes) -> dict:
 # Endpoints
 # ═══════════════════════════════════════════════════════════
 
-def _render_dashboard(template: str):
+_DASHBOARD_FRAGMENTS = (
+    ("<!-- GODMODE_TACTICAL_MAP_CONTROLS -->", "tactical-map.html"),
+    ("<!-- GODMODE_DASHBOARD_AUTHOR_PANEL -->", "dashboard-author.html"),
+    ("/* GODMODE_TACTICAL_MAP_CSS */", "tactical-map.css"),
+    ("/* GODMODE_DASHBOARD_AUTHOR_CSS */", "dashboard-author.css"),
+)
+# One inline script: the dashboard entry point runs after the modules it uses.
+_DASHBOARD_SCRIPTS = ("tactical-map.js", "dashboard-author.js", "dashboard.js")
+
+
+def _dashboard_asset(name: str) -> str:
+    return (_SOURCE_DIR / name).read_text(encoding="utf-8")
+
+
+def _render_dashboard():
     nonce = secrets.token_urlsafe(24)
-    html = (_SOURCE_DIR / (template + ".html")).read_text(encoding="utf-8")
-    script = (_SOURCE_DIR / (template + ".js")).read_text(encoding="utf-8")
+    html = _dashboard_asset("dashboard.html")
+    for marker, name in _DASHBOARD_FRAGMENTS:
+        html = html.replace(marker, _dashboard_asset(name), 1)
     # The hint is useful before the Dynamic World addon identifies a live terrain.
     hint = os.getenv("GODMODE_DASHBOARD_MAP", "").strip().lower()
     terrain = hint if hint in TERRAINS else ""
     html = html.replace('data-terrain="GODMODE_DASHBOARD_MAP"', f'data-terrain="{terrain}"')
     html = html.replace('nonce="GODMODE_CSP_NONCE"', f'nonce="{nonce}"')
+    # Scripts go in last so that none of the substitutions above rewrite their source.
+    script = "\n".join(_dashboard_asset(name) for name in _DASHBOARD_SCRIPTS)
     html = html.replace("GODMODE_DASHBOARD_SCRIPT", script, 1)
     policy = (
         f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
@@ -7644,12 +7662,19 @@ def _render_dashboard(template: str):
 
 @app.get("/dashboard")
 async def dashboard():
-    return _render_dashboard("dashboard")
+    return _render_dashboard()
 
 
 @app.get("/dashboard/field-intelligence")
-async def field_intelligence():
-    return _render_dashboard("field-intelligence")
+async def field_intelligence(request: Request):
+    """Send old bookmarks to the single dashboard, keeping only a well-formed game selection."""
+    # Relative, so a reverse-proxy or ASGI mount prefix survives. The route is
+    # public: check the id's syntax only and never consult the registry here.
+    target = "../dashboard"
+    games = request.query_params.getlist("game")
+    if len(games) == 1 and GAME_ID_PATTERN.fullmatch(games[0]):
+        target += "?game=" + games[0]
+    return RedirectResponse(target, status_code=307, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/dashboard/maps", include_in_schema=False)
@@ -7727,6 +7752,16 @@ async def dashboard_intel_order(request: Request):
         if _resetting or epoch != _session_epoch:
             raise HTTPException(status_code=409, detail="The match was reset.")
         return _content_call(_intel_orders.queue, order)
+
+
+@app.post("/api/dashboard/intel/orders", include_in_schema=False)
+async def dashboard_intel_orders(request: Request):
+    epoch = _session_epoch
+    orders = await _read_content_request(request, MapOrders, "Select valid groups, order, and map destination.")
+    async with _state_lock:
+        if _resetting or epoch != _session_epoch:
+            raise HTTPException(status_code=409, detail="The match was reset.")
+        return {"orders": _content_call(_intel_orders.queue_many, orders)}
 
 
 class _OperatorChatMessage(BaseModel):
@@ -7966,6 +8001,7 @@ _FIELD_WRITES = {
     "action": ("/api/dashboard/content/action", dashboard_content_action),
     "suggest": ("/api/dashboard/content/suggest", dashboard_content_suggest),
     "order": ("/api/dashboard/intel/order", dashboard_intel_order),
+    "orders": ("/api/dashboard/intel/orders", dashboard_intel_orders),
 }
 
 

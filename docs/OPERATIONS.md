@@ -83,8 +83,9 @@ model status.
 Switch to **AI Ops** to see planner status, LLM latency, battle plan phase and
 planned orders, **Execution evidence** (game-reported `commands_executed`,
 recent command results, and tactic outcomes separated from planned intent), and
-recent operational activity. **Chat** sends advisory-only questions to the
-currently selected server's configured model without issuing game orders.
+recent operational activity. In **Chat**, **Ask** is advisory. **Run in game**
+queues a supported action for the selected game's current match. Check the game
+target before submitting and look for an in-game acknowledgement afterward.
 
 Use **Tracks** and **Author** inside the same unlocked dashboard. The map and its batch orders, authoring, and other controls are scoped to the selected game. Update both the hub and its peers to a middleware release that supports batch orders. Unrevealed discoveries are excluded from the ordinary report and appear only in the admin's opt-in secrets layer. [Authoring and order status guide](DASHBOARD.md#author-a-dynamic-world-objective)
 

@@ -137,6 +137,7 @@
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
       flex-wrap: wrap;
     }
+    #field-intelligence-link { white-space: nowrap; min-height: 44px; display: inline-flex; align-items: center; }
     .game-tabs { display: flex; align-items: center; gap: 6px; overflow-x: auto; max-width: 100%; padding-bottom: 2px; flex: 1 1 auto; }
     .game-tab {
       display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px;
@@ -383,6 +384,7 @@
           <select id="game-select" aria-label="Select game server"></select>
         </div>
         <span id="fleet-summary-badge" class="meta tabular"></span>
+        <a id="field-intelligence-link" class="meta" href="dashboard/field-intelligence" hidden>Field intelligence ↗</a>
       </section>
 
       <section class="kpi-strip" aria-label="Selected server summary">
@@ -463,6 +465,9 @@
               <span id="map-attribution" class="meta">
                 <span id="everon-credit" hidden>Imagery <a href="https://reforgercommandcenter.com/" target="_blank" rel="noopener noreferrer">RCC</a> ·
                   <a href="https://reforger.recoil.org/everon/" target="_blank" rel="noopener noreferrer">Bewilderbeest</a> ·
+                  <a href="https://www.bohemia.net/en/licenses/arma-public-license-share-alike" target="_blank" rel="noopener noreferrer">APL-SA</a>
+                </span>
+                <span id="arland-credit" hidden>Engine-sampled Arland relief ·
                   <a href="https://www.bohemia.net/en/licenses/arma-public-license-share-alike" target="_blank" rel="noopener noreferrer">APL-SA</a>
                 </span>
                 <span id="grid-credit">Enfusion world coordinates</span>

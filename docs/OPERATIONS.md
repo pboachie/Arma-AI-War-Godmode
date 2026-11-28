@@ -22,7 +22,7 @@ Use `/api/health` with the admin key or check the dashboard via its [SSH tunnel]
 
 Unlock with the hub middleware's admin API key (`GODMODE_API_KEY`) over the
 existing SSH tunnel. Single-game deployments work with no extra configuration
-and present the local server as the default game.
+and present the local server as the default game. [Illustrated dashboard walkthrough](DASHBOARD.md).
 
 ### Multi-server fleet mode
 
@@ -65,7 +65,8 @@ The tactical map follows the selected server's configured terrain:
   1 km grid, Bewilderbeest landmark labels, and RCC / Bewilderbeest / APL-SA
   attribution. Set `GODMODE_DASHBOARD_MAP=everon` (or `terrain: "everon"` in
   the registry) only when that server runs Everon.
-- **Other terrains (e.g., Arland `4096 m` / `500 m` grid)** render a calibrated
+- **Arland (`4096 m` / `500 m` grid)** renders calibrated relief sampled from stock Arland terrain. Select `terrain: "arland"` in the registry or set `GODMODE_DASHBOARD_MAP=arland`. [Arland map notice](../middleware/arland-map.NOTICE.md)
+- **Other terrains or an explicit grid fallback** render a calibrated
   Enfusion metric coordinate grid without fabricated satellite imagery. Configure
   `GODMODE_TERRAIN_NAME`, `GODMODE_TERRAIN_SIZE`, and `GODMODE_TERRAIN_GRID_STEP`
   (or `terrain: {id, name, size_m, basemap: "grid", grid_step_m}` in the
@@ -84,6 +85,8 @@ planned orders, **Execution evidence** (game-reported `commands_executed`,
 recent command results, and tactic outcomes separated from planned intent), and
 recent operational activity. **Chat** sends advisory-only questions to the
 currently selected server's configured model without issuing game orders.
+
+Use **Field intelligence** from the selected server to open its live feed, named or mounted tracks, and optional Dynamic World authoring. The same hub key unlocks the separate view. It binds authoring, map orders, and other controls to that server. Unrevealed discoveries are excluded from the ordinary report and only appear in the admin's opt-in secrets layer. [Authoring and order status guide](DASHBOARD.md#author-a-dynamic-world-objective)
 
 The page refreshes the selected server every 10 seconds and polls the fleet
 every 15 seconds. After 75 seconds without a fresh SITREP, markers are labeled

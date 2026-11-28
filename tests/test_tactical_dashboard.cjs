@@ -108,6 +108,11 @@ test("resolves terrain per selected game and enforces strict client dashboard pa
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games"), true);
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/fleet"), true);
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/maps/everon"), true);
+  assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/maps/arland"), true);
+  const relief = terrainConfigFor({terrain: {id: "arland", name: "Arland", basemap: "arland", size_m: 12000}});
+  assert.equal(relief.basemap, "arland");
+  assert.equal(relief.size_m, 4096);
+  assert.equal(relief.grid_step_m, 500);
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/snapshot"), true);
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/data/health"), true);
   assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/manual-command"), true);

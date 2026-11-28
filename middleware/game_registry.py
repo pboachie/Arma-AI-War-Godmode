@@ -55,7 +55,7 @@ DIAGNOSTIC_VIEWS: dict[str, str] = {
     "reports": "/api/battle-summaries",
 }
 
-# Fixed terrain presets. Only Everon ships a calibrated satellite basemap.
+# Fixed terrain presets. Everon has satellite imagery; Arland has engine-sampled relief.
 TERRAIN_PRESETS: dict[str, dict[str, Any]] = {
     "everon": {
         "id": "everon",
@@ -68,7 +68,7 @@ TERRAIN_PRESETS: dict[str, dict[str, Any]] = {
         "id": "arland",
         "name": "Arland",
         "size_m": 4096,
-        "basemap": "grid",
+        "basemap": "arland",
         "grid_step_m": 500,
     },
     "kolguyev": {
@@ -86,7 +86,7 @@ class TerrainConfig:
     id: str
     name: str
     size_m: int
-    basemap: str  # "everon" | "grid" | "none"
+    basemap: str  # "everon" | "arland" | "grid" | "none"
     grid_step_m: int
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -325,6 +325,9 @@ def _parse_terrain(raw: Any, fallback_map: str = "") -> TerrainConfig:
         if requested_basemap == "everon" or (not requested_basemap and slug == "everon"):
             basemap = "everon"
             size_m = 12800
+        elif slug == "arland" and requested_basemap in ("", "arland"):
+            basemap = "arland"
+            size_m = 4096
         elif requested_basemap in ("grid", "none"):
             basemap = requested_basemap
         else:
@@ -367,7 +370,7 @@ def _local_entry_from_env() -> GameEntry:
             "name": terrain_name,
             "size_m": terrain_size,
             "grid_step_m": grid_step,
-            "basemap": "everon" if map_env == "everon" else "grid",
+            "basemap": map_env if map_env in ("everon", "arland") else "grid",
         })
     else:
         terrain = _parse_terrain(None, fallback_map=map_env)

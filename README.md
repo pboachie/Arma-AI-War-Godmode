@@ -2,7 +2,11 @@
 
 AI War is an experimental game-master addon for fictional matches in Arma Reforger. A server-side script sends an in-game situation report to Python middleware. If you enable an LLM provider, the middleware can turn that report into game commands for things like weather, objectives, NPC groups, and vehicles. Game scripts still handle local behavior, and server operators remain in control of deployment and configuration.
 
-This repository supplies the self-hostable FastAPI middleware, dashboard, and dedicated-server configuration tooling. The game addons are distributed separately through Bohemia's Workshop. Starting the middleware does not install or run the game. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9) · [AI War – Everon](https://reforger.armaplatform.com/workshop/B161D59D617A4AF5)
+This repository supplies the self-hostable FastAPI middleware, dashboard, and dedicated-server configuration tooling. The game addons are distributed separately through Bohemia's Workshop. Starting the middleware does not install or run the game. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9) · [AI War – Everon](https://reforger.armaplatform.com/workshop/B161D59D617A4AF5) · [AI War – Relay Rush](https://reforger.armaplatform.com/workshop/6D046F86C198E7AB) · [AI War – Dynamic World](https://reforger.armaplatform.com/workshop/144133450A9678A7)
+
+![AI War Field Intelligence on Everon, with a selected mounted player, vehicle and seat details, and a movement trail](docs/media/field-intelligence-everon.jpg)
+
+The screenshot uses a demo match. [See the dashboard walkthrough, mobile view, and animated objective demo](docs/DASHBOARD.md).
 
 ## Start the middleware on a Linux VPS
 
@@ -43,18 +47,15 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 your-user@y
 
 Open `http://127.0.0.1:18080/dashboard` on that workstation. The dashboard's protected API calls use `X-API-Key` with the admin key (`GODMODE_API_KEY`). Retrieve that value from `middleware/.env` on the VPS in a private editor and enter it in the dashboard on a trusted workstation. Do not put it in a URL, shell command, addon, or support message.
 
-For an Everon match, the dashboard renders the calibrated **Everon · satellite**
-map with player, friendly AI, enemy AI, vehicle, and site tracks. When managing
-multiple isolated Arma servers (such as Everon plus a second Reforger terrain
-like Arland), configure `GODMODE_GAMES_FILE` (or `GODMODE_GAMES_JSON`) on the
-hub middleware to switch servers, inspect fleet health, view calibrated metric
-grid fallbacks for non-Everon maps, and issue per-game broadcast, weather, and
-time controls. See [tactical dashboard operation](docs/OPERATIONS.md#tactical-dashboard).
+Pick a server in **Fleet** to see its own reports, map, AI decisions, and controls. **Field intelligence** opens that server's searchable track view with player names, vehicle details, and movement trails where the game reports them. On a compatible Dynamic World match, **Author** places hold zones or hidden discoveries before or during a game. These controls do not require a model.
+
+When managing multiple isolated Arma servers, configure `GODMODE_GAMES_FILE` (or `GODMODE_GAMES_JSON`) on the
+hub middleware to switch servers, inspect fleet health, view Everon satellite or Arland relief maps, and issue per-game broadcast, weather, and time controls. Other terrains can use a metric grid. [Dashboard walkthrough](docs/DASHBOARD.md) · [Fleet configuration](docs/OPERATIONS.md#multi-server-fleet-mode)
 
 ## Play a match with the addon
 
 1. Install the Arma Reforger dedicated server separately using SteamCMD. Generate a private server config and verify the vanilla server before adding the mod. [Dedicated-server setup](docs/SERVER_SETUP.md)
-2. Add Core 1.0.7 to stock Conflict, or use the separate Everon 1.0.0 scenario. Set the game key and optional remote middleware URL in the dedicated server profile. [Connect the addon](docs/ADDON_SETUP.md)
+2. Pin Core 1.0.11 and choose stock Conflict, the Everon 1.2.0 scenario, or Relay Rush 1.0.0. Set the game key and middleware URL in the dedicated server profile. [Exact Workshop pins and bridge setup](docs/ADDON_SETUP.md) · [Relay Rush rules and hosting](docs/RELAY_RUSH.md)
 3. Once you are ready for model calls, set `LLM_PROVIDER` and the matching provider credential in `middleware/.env`, then recreate the middleware container. This may send in-game state to your configured provider and incur charges. [Provider setup and verification](docs/SERVER_SETUP.md#enable-a-provider)
 
 For updates, backups, rollback, or troubleshooting, see the [operator runbook](docs/OPERATIONS.md). For credential boundaries and private vulnerability reporting, see [Security](SECURITY.md). For tests and dependency maintenance, see the [development guide](docs/DEVELOPMENT.md).

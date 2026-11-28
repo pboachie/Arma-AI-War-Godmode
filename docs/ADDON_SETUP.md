@@ -1,6 +1,6 @@
 # Connect AI War to middleware
 
-Core 1.0.7 adds the server-profile URL override and game-key authentication. Version 1.0.6 predates both. Do not disable middleware authentication to use the older build. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9)
+The examples pin AI War Core 1.0.11. Pair it with middleware v3.0.9 or later for faster ready-command pickup. Core 1.0.6 predates game-key authentication and the server-profile URL override. Do not disable middleware authentication to use the older build. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9)
 
 ## Pin the Workshop build
 
@@ -8,7 +8,7 @@ For stock Conflict, leave the default `ARMA_SCENARIO_ID` unchanged and save this
 
 ```json
 [
-  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.7"}
+  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.11"}
 ]
 ```
 
@@ -16,10 +16,12 @@ For the custom Everon scenario, set `ARMA_SCENARIO_ID={A485A1003778460A}Missions
 
 ```json
 [
-  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.7"},
-  {"modId": "B161D59D617A4AF5", "name": "AI War - Everon", "version": "1.0.0"}
+  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.11"},
+  {"modId": "B161D59D617A4AF5", "name": "AI War - Everon", "version": "1.2.0"}
 ]
 ```
+
+For Relay Rush, use its [separate scenario ID and pins](RELAY_RUSH.md#host-it). For Dynamic World, use [the supported stock Conflict scenario and authoring guide](DASHBOARD.md#author-a-dynamic-world-objective).
 
 Generate a new configuration at a private path. Inspect it before replacing the live configuration.
 
@@ -76,4 +78,4 @@ reported squads a local hold order without cancelling active orders or
 inventing a story event. The next full report can start a new model decision.
 The command log labels this `local_fallback` so it isn't mistaken for GLM output.
 
-Both published scenarios started and authenticated to loopback middleware on a clean Linux dedicated server. Live player and model behavior, and external HTTPS on a hosting panel, remain unverified.
+Repeat the startup and command checks on the server you deploy. Workshop publication, middleware liveness, and an actual player playtest are separate checks.

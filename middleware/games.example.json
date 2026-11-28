@@ -27,7 +27,7 @@
         "id": "arland",
         "name": "Arland",
         "size_m": 4096,
-        "basemap": "grid",
+        "basemap": "arland",
         "grid_step_m": 500
       },
       "max_players": 16

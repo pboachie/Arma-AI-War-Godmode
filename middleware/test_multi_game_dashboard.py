@@ -364,6 +364,26 @@ def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch
             assert ev_snap["sections"]["game"]["data"]["state"]["objective"] == "Hold Montignac"
             assert ar_snap["sections"]["game"]["data"]["state"]["objective"] == "Secure Arleville"
 
+            # Field Intelligence uses the selected target and the same hub auth boundary.
+            field_path = "/api/dashboard/games/arland/field/"
+            peer_only = {"terrain_id": "arland", "node": {
+                "kind": "hold_zone", "title": "Arland fixture objective", "briefing": "Hold this point.",
+                "faction": "US", "x": 2506, "z": 2267, "radius_m": 15, "duration_s": 10, "timeout_s": 90,
+            }}
+            shell = hub_client.get("/dashboard/field-intelligence")
+            assert shell.status_code == 200 and "Field intelligence" in shell.text
+            assert PEER_ADMIN not in shell.text and peer_server.url not in shell.text
+            assert "nonce-" in shell.headers["Content-Security-Policy"]
+            assert hub_client.get(field_path + "content", headers=HUB_GAME_HEADER).status_code == 401
+            assert hub_client.post(field_path + "drafts", headers=PEER_ADMIN_HEADER, json=peer_only).status_code == 401
+            assert hub_client.get(field_path + "unknown", headers=HUB_ADMIN_HEADER).status_code == 404
+            assert hub_client.get("/api/dashboard/games/wrong-key/field/content", headers=HUB_ADMIN_HEADER).status_code == 502
+            assert hub_client.post(field_path + "drafts", headers=HUB_ADMIN_HEADER, json=peer_only).status_code == 200
+            peer_drafts = hub_client.get(field_path + "content", headers=HUB_ADMIN_HEADER).json()["drafts"]
+            assert [draft["node"]["title"] for draft in peer_drafts] == ["Arland fixture objective"]
+            assert hub_client.get("/api/dashboard/games/everon/field/content",
+                                  headers=HUB_ADMIN_HEADER).json()["drafts"] == []
+
             # Writes to Arland ONLY affect Arland, never Everon!
             write_ar = hub_client.post(
                 "/api/dashboard/games/arland/manual-command",

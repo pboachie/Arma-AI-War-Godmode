@@ -180,6 +180,9 @@
       return {id: "arland", name: "Arland / 4.1 km Grid", size_m: 4096, basemap: "grid", grid_step_m: 500};
     }
     const t = game?.terrain;
+    if (t?.id === "arland" && t.basemap === "arland") {
+      return {id: "arland", name: "Arland", size_m: 4096, basemap: "arland", grid_step_m: 500};
+    }
     if (t && typeof t === "object" && (t.basemap === "everon" || t.basemap === "grid")) {
       const size = Number.isFinite(t.size_m) && t.size_m >= 500 ? t.size_m : WORLD;
       const step = Number.isFinite(t.grid_step_m) && t.grid_step_m >= 100 ? t.grid_step_m : (size <= 6000 ? 500 : 1000);
@@ -200,7 +203,7 @@
   function isAllowedDashboardPath(method, path) {
     if (typeof path !== "string" || !path.startsWith("/")) return false;
     if (method === "GET") {
-      if (path === "/api/dashboard/games" || path === "/api/dashboard/fleet" || path === "/api/dashboard/maps/everon") {
+      if (path === "/api/dashboard/games" || path === "/api/dashboard/fleet" || (path === "/api/dashboard/maps/everon" || path === "/api/dashboard/maps/arland")) {
         return true;
       }
       const snap = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/snapshot$/.exec(path);
@@ -232,7 +235,10 @@
   if (typeof document === "undefined") return;
 
   const byId = id => document.getElementById(id);
-  const terrainPath = "/api/dashboard/maps/everon";
+  const terrainPaths = Object.freeze({
+    everon: "/api/dashboard/maps/everon", arland: "/api/dashboard/maps/arland",
+  });
+  const mapImage = path => Object.values(terrainPaths).includes(path);
   const base = new URL(".", location.href);
   const svg = byId("battle-map");
   const terrainSelect = byId("terrain");
@@ -261,7 +267,8 @@
   let games = [], selectedGameId = "", fleetById = new Map();
   let currentSnap = null, receipt = 0, tracks = [], selection = "";
   let activeTerrain = terrainConfigFor(null, "auto", defaultTerrainHint);
-  let everonBlobUrl = "", mapReady = false, drag;
+  const mapBlobUrls = new Map();
+  let mapReady = false, drag;
   let activeSideView = "situation", activeMobileView = "map";
   let transcriptsByGame = new Map();
   let camera = {x: WORLD / 2, y: WORLD / 2, span: WORLD};
@@ -282,9 +289,9 @@
     if (active !== session || !isAllowedDashboardPath(method, path)) throw new Error("Request not permitted");
     const url = new URL(path.slice(1), base);
     if (url.origin !== base.origin || url.username || url.password) throw new Error("Invalid API destination");
-    const isMap = path === terrainPath;
+    const isMap = mapImage(path);
     const isChat = path.endsWith("/chat");
-    const headers = {"X-API-Key": active.key, Accept: isMap ? "image/jpeg" : "application/json"};
+    const headers = {"X-API-Key": active.key, Accept: isMap ? (path === terrainPaths.arland ? "image/png" : "image/jpeg") : "application/json"};
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const signals = [active.abort.signal, AbortSignal.timeout(isChat ? 60000 : isMap ? 18000 : 10000)];
     if (extraSignal) signals.push(extraSignal);
@@ -317,10 +324,8 @@
   }
 
   function revokeEveronBlob() {
-    if (everonBlobUrl) {
-      URL.revokeObjectURL(everonBlobUrl);
-      everonBlobUrl = "";
-    }
+    for (const url of mapBlobUrls.values()) URL.revokeObjectURL(url);
+    mapBlobUrls.clear();
   }
 
   function lock(message = "", error = false) {
@@ -476,12 +481,14 @@
 
     byId("terrain-badge").textContent = activeTerrain.basemap === "everon"
       ? "Everon · satellite"
+      : activeTerrain.basemap === "arland" ? "Arland · relief"
       : activeTerrain.basemap === "grid"
         ? (activeTerrain.name || "Enfusion") + " · " + (span / 1000).toFixed(1) + " km grid"
         : "No terrain set";
 
     byId("everon-credit").hidden = activeTerrain.basemap !== "everon";
-    byId("grid-credit").hidden = activeTerrain.basemap === "everon";
+    byId("arland-credit").hidden = activeTerrain.basemap !== "arland";
+    byId("grid-credit").hidden = ["everon", "arland"].includes(activeTerrain.basemap);
     if (activeTerrain.basemap === "grid") {
       byId("grid-credit").textContent = "Enfusion metric grid · " + span + " m × " + span + " m ("
         + activeTerrain.grid_step_m + " m lines) · No calibrated satellite basemap";
@@ -514,38 +521,40 @@
       return;
     }
 
-    // Everon calibrated satellite basemap (cached per unlocked session)
-    if (everonBlobUrl) {
-      byId("basemap").setAttribute("href", everonBlobUrl);
+    // Calibrated imagery is cached only for this unlocked dashboard session.
+    const imageId = activeTerrain.basemap;
+    const step = activeTerrain.grid_step_m;
+    const applyImage = url => {
+      byId("basemap").setAttribute("href", url);
       mapReady = true;
       setMapOverlay("");
-      drawGrid(WORLD, 1000, false);
+      drawGrid(span, step, false);
       renderTrackViews();
       scheduleDraw();
+    };
+    if (mapBlobUrls.has(imageId)) {
+      applyImage(mapBlobUrls.get(imageId));
       return;
     }
-    setMapOverlay("Loading Everon satellite basemap…");
+    setMapOverlay(imageId === "everon" ? "Loading Everon satellite basemap…" : "Loading Arland relief…");
     let candidate;
     try {
-      const blob = await request(active, terrainPath);
+      const blob = await request(active, terrainPaths[imageId]);
       if (active !== session || attempt !== terrainSerial) return;
-      if (blob.type !== "image/jpeg") throw new Error("Invalid map image format");
+      if (blob.type !== (imageId === "everon" ? "image/jpeg" : "image/png")) {
+        throw new Error("Invalid map image format");
+      }
       candidate = URL.createObjectURL(blob);
       const img = new Image();
       img.src = candidate;
       await img.decode();
       if (active !== session || attempt !== terrainSerial) return;
-      everonBlobUrl = candidate;
+      mapBlobUrls.set(imageId, candidate);
+      applyImage(candidate);
       candidate = undefined;
-      byId("basemap").setAttribute("href", everonBlobUrl);
-      mapReady = true;
-      setMapOverlay("");
-      drawGrid(WORLD, 1000, false);
-      renderTrackViews();
-      scheduleDraw();
     } catch {
       if (active === session && attempt === terrainSerial) {
-        setMapOverlay("Everon imagery could not load. Use Refresh to retry.");
+        setMapOverlay("Map imagery could not load. Use Refresh to retry.");
       }
     } finally {
       if (candidate) URL.revokeObjectURL(candidate);
@@ -980,6 +989,11 @@
 
     // Header title & subtitle
     byId("header-title").textContent = game ? game.name : "Tactical dashboard";
+    const fieldLink = byId("field-intelligence-link");
+    fieldLink.hidden = !game?.configured;
+    if (game?.configured) {
+      fieldLink.href = "dashboard/field-intelligence?game=" + encodeURIComponent(game.id);
+    }
     const subParts = [
       game?.scenario || clean(state?.mission_name, 80) || clean(state?.mission_id, 60),
       activeTerrain.name ? activeTerrain.name + " (" + (activeTerrain.size_m / 1000).toFixed(1) + " km)" : "",
@@ -1345,7 +1359,8 @@
       if (active !== session) return;
       active.unlocked = true;
       games = array(discovery?.games);
-      const defaultId = discovery?.default_game_id || games[0]?.id || "";
+      const requested = new URL(location.href).searchParams.get("game");
+      const defaultId = games.find(g => g.id === requested)?.id || discovery?.default_game_id || games[0]?.id || "";
       if (clean(discovery?.registry_error, 200)) {
         byId("registry-banner").textContent = "Registry warning: " + clean(discovery.registry_error, 200);
         byId("registry-banner").hidden = false;
@@ -1584,7 +1599,7 @@
   byId("view").addEventListener("change", () => { void refreshDebug(); });
   byId("diagnostics").addEventListener("toggle", () => { void refreshDebug(); });
   byId("refresh").addEventListener("click", () => {
-    if (!mapReady && activeTerrain.basemap === "everon") void configureTerrain(true);
+    if (!mapReady && Boolean(terrainPaths[activeTerrain.basemap])) void configureTerrain(true);
     void refreshFleet();
     return refreshSelected();
   });

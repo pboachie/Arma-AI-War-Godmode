@@ -426,7 +426,9 @@ async function main() {
       window.fetch = (url, opts) => {
         if (String(url).includes('/games/everon/snapshot')) {
           return new Promise((resolve, reject) => {
-            const p = origFetch(url, opts);
+            // Keep the response late without leaving an aborted browser task unhandled.
+            const p = origFetch(url, {...opts, signal: undefined});
+            p.catch(() => {});
             window.__e2eReleaseEveron = () => p.then(resolve, reject);
           });
         }

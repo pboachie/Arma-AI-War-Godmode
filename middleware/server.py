@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
+from dynamic_world import ContentError, DraftAction, DraftSave, DraftSuggestion, DynamicWorld, DynamicWorldReport, suggest_draft
+from intel_orders import IntelOrders, MapOrder
 from side_operations import (
     SIDE_OPERATION_PROMPT,
     SideOperationDecision,
@@ -47,6 +49,7 @@ from side_operations import (
 )
 from tactical_objectives import generate_tactical_objectives as _tac_obj_impl
 from tactical_objectives import inject_tactical_intel as _tac_intel_impl
+from terrain_maps import TERRAINS
 
 # Load .env file if present (before any os.getenv calls)
 try:
@@ -690,8 +693,11 @@ class SitrepPlayer(SitrepModel):
     position: list = Field(default_factory=lambda: [0, 0, 0])
     health: float | None = None
     health_pct: float | None = Field(default=None, ge=0.0, le=1.0)
-    is_in_vehicle: bool = False
+    is_in_vehicle: bool | None = None
     vehicle_type: str | None = None
+    vehicle_label: str = ""
+    vehicle_seat: str = ""
+    faction: str = ""
     weapon: str = ""
     vehicle: str = ""
     velocity: list = Field(default_factory=lambda: [0, 0, 0])
@@ -707,6 +713,16 @@ class SitrepPlayer(SitrepModel):
         if isinstance(data, dict) and "pos" in data and "position" not in data:
             return {**data, "position": data["pos"]}
         return data
+
+    @field_validator("name", "vehicle_label", "faction")
+    @classmethod
+    def display_label(cls, value: str) -> str:
+        return "".join(c for c in value if c.isprintable()).strip()[:96]
+
+    @field_validator("vehicle_seat", mode="before")
+    @classmethod
+    def known_vehicle_role(cls, value) -> str:
+        return "operator" if value == "operator" else ""
 
     @field_validator("position")
     @classmethod
@@ -839,6 +855,7 @@ class GameSitrep(SitrepModel):
     recent_events: list[str | SitrepEvent] = Field(default_factory=list)
     mission_state: dict | None = None
     side_operations: SideOperationReport | None = None
+    dynamic_world: DynamicWorldReport | None = None
 
     @field_validator("mission_state", mode="before")
     @classmethod
@@ -871,9 +888,9 @@ class GameSitrep(SitrepModel):
                 result[field] = [entry for entry in item[-32:] if text_field(entry)]
         return result or None
 
-    @field_validator("side_operations", mode="wrap")
+    @field_validator("side_operations", "dynamic_world", mode="wrap")
     @classmethod
-    def validate_side_operations(cls, value, handler):
+    def validate_optional_extension(cls, value, handler):
         try:
             return handler(value)
         except ValidationError:
@@ -3912,6 +3929,8 @@ _session_epoch = 0
 _resetting = False
 _summary_jobs: set[asyncio.Task] = set()
 _side_operations = SideOperationLoop()
+_dynamic_world = DynamicWorld(_STATE_DIR / "dynamic_world_state" / "drafts.json", _read_state_json, _write_state_json)
+_intel_orders = IntelOrders()
 _side_operation_task: asyncio.Task | None = None
 
 
@@ -7606,13 +7625,13 @@ def _parse_game_master_body(raw_body: bytes) -> dict:
 # Endpoints
 # ═══════════════════════════════════════════════════════════
 
-@app.get("/dashboard")
-async def dashboard():
+def _render_dashboard(template: str):
     nonce = secrets.token_urlsafe(24)
-    html = (_SOURCE_DIR / "dashboard.html").read_text(encoding="utf-8")
-    script = (_SOURCE_DIR / "dashboard.js").read_text(encoding="utf-8")
-    # Core SITREPs don't identify the loaded terrain. Only honor a known admin choice.
-    terrain = "everon" if os.getenv("GODMODE_DASHBOARD_MAP", "").strip().lower() == "everon" else ""
+    html = (_SOURCE_DIR / (template + ".html")).read_text(encoding="utf-8")
+    script = (_SOURCE_DIR / (template + ".js")).read_text(encoding="utf-8")
+    # The hint is useful before the Dynamic World addon identifies a live terrain.
+    hint = os.getenv("GODMODE_DASHBOARD_MAP", "").strip().lower()
+    terrain = hint if hint in TERRAINS else ""
     html = html.replace('data-terrain="GODMODE_DASHBOARD_MAP"', f'data-terrain="{terrain}"')
     html = html.replace('nonce="GODMODE_CSP_NONCE"', f'nonce="{nonce}"')
     html = html.replace("GODMODE_DASHBOARD_SCRIPT", script, 1)
@@ -7620,13 +7639,94 @@ async def dashboard():
         f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
         "connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )
-    return HTMLResponse(html, headers={"Content-Security-Policy": policy})
+    return HTMLResponse(html, headers={"Content-Security-Policy": policy, "Cache-Control": "no-store"})
 
 
-@app.get("/api/dashboard/maps/everon", include_in_schema=False)
-async def dashboard_everon_map():
-    # Deliberately not a public route or a path-parameter-based file server.
-    return FileResponse(_SOURCE_DIR / "everon-map.jpg", media_type="image/jpeg")
+@app.get("/dashboard")
+async def dashboard():
+    return _render_dashboard("dashboard")
+
+
+@app.get("/dashboard/field-intelligence")
+async def field_intelligence():
+    return _render_dashboard("field-intelligence")
+
+
+@app.get("/api/dashboard/maps", include_in_schema=False)
+async def dashboard_maps():
+    return {"terrains": [profile.describe() for profile in TERRAINS.values()]}
+
+
+@app.get("/api/dashboard/maps/{terrain_id}", include_in_schema=False)
+async def dashboard_map_image(terrain_id: str):
+    profile = TERRAINS.get(terrain_id)
+    if not profile or not profile.image:
+        raise HTTPException(status_code=404, detail="No image for this terrain")
+    return FileResponse(_SOURCE_DIR / profile.image, media_type=profile.image_type)
+
+
+async def _read_content_request(request: Request, model, detail="Check the draft fields and their allowed values."):
+    raw = bytearray()
+    try:
+        async with asyncio.timeout(8):
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > 8192:
+                    raise HTTPException(status_code=413, detail="Content request exceeds 8 KiB")
+                raw.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail="Content request timed out") from None
+    try:
+        return model.model_validate_json(raw)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail=detail) from None
+
+
+def _content_call(callback, *args, **kwargs):
+    try:
+        return callback(*args, **kwargs)
+    except ContentError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+
+@app.get("/api/dashboard/content", include_in_schema=False)
+async def dashboard_content():
+    return _content_call(_dynamic_world.view)
+
+
+@app.get("/api/dashboard/content/secrets", include_in_schema=False)
+async def dashboard_content_secrets():
+    return _content_call(_dynamic_world.view, include_secrets=True)
+
+
+@app.post("/api/dashboard/content/drafts", include_in_schema=False)
+async def dashboard_content_save(request: Request):
+    return _content_call(_dynamic_world.save, await _read_content_request(request, DraftSave))
+
+
+@app.post("/api/dashboard/content/action", include_in_schema=False)
+async def dashboard_content_action(request: Request):
+    return _content_call(_dynamic_world.act, await _read_content_request(request, DraftAction))
+
+
+@app.post("/api/dashboard/content/suggest", include_in_schema=False)
+async def dashboard_content_suggest(request: Request):
+    node = _content_call(suggest_draft, await _read_content_request(request, DraftSuggestion))
+    return {"origin": "local_template", "node": node.model_dump()}
+
+
+@app.get("/api/dashboard/intel", include_in_schema=False)
+async def dashboard_intel():
+    return _intel_orders.view()
+
+
+@app.post("/api/dashboard/intel/order", include_in_schema=False)
+async def dashboard_intel_order(request: Request):
+    epoch = _session_epoch
+    order = await _read_content_request(request, MapOrder, "Select a valid group, order, and map destination.")
+    async with _state_lock:
+        if _resetting or epoch != _session_epoch:
+            raise HTTPException(status_code=409, detail="The match was reset.")
+        return _content_call(_intel_orders.queue, order)
 
 
 class _OperatorChatMessage(BaseModel):
@@ -7854,6 +7954,60 @@ async def _read_bounded_json_body(request: Request, limit_bytes: int, label: str
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="Expected a JSON object")
     return bytes(raw)
+
+
+_FIELD_READS = {
+    "content": ("/api/dashboard/content", dashboard_content),
+    "secrets": ("/api/dashboard/content/secrets", dashboard_content_secrets),
+    "intel": ("/api/dashboard/intel", dashboard_intel),
+}
+_FIELD_WRITES = {
+    "drafts": ("/api/dashboard/content/drafts", dashboard_content_save),
+    "action": ("/api/dashboard/content/action", dashboard_content_action),
+    "suggest": ("/api/dashboard/content/suggest", dashboard_content_suggest),
+    "order": ("/api/dashboard/intel/order", dashboard_intel_order),
+}
+
+
+@app.get("/api/dashboard/games/{game_id}/field/{view}", include_in_schema=False)
+async def dashboard_game_field_view(game_id: str, view: str):
+    """Get one field-intelligence view from exactly one registered game."""
+    entry = _resolve_registered_game(game_id)
+    route = _FIELD_READS.get(view)
+    if route is None:
+        raise HTTPException(status_code=404, detail="Unknown field view")
+    if not entry.configured:
+        raise HTTPException(status_code=503, detail=entry.config_error or "Game is misconfigured")
+    path, local_handler = route
+    if entry.kind == "local":
+        return await local_handler()
+    status, data, err = await _game_registry.remote_request(entry, "GET", path, timeout=6.0)
+    if status != 200 or not isinstance(data, dict):
+        raise_for_upstream_error(status, data, err, action="Field view")
+    return data
+
+
+@app.post("/api/dashboard/games/{game_id}/field/{action}", include_in_schema=False)
+async def dashboard_game_field_action(game_id: str, action: str, request: Request):
+    """Apply an allowlisted authoring or map-order action to only the selected game."""
+    entry = _resolve_registered_game(game_id)
+    route = _FIELD_WRITES.get(action)
+    if route is None:
+        raise HTTPException(status_code=404, detail="Unknown field action")
+    if not entry.configured:
+        raise HTTPException(status_code=503, detail=entry.config_error or "Game is misconfigured")
+    path, local_handler = route
+    if entry.kind == "local":
+        return await local_handler(request)
+    try:
+        async with asyncio.timeout(8):
+            raw = await _read_bounded_json_body(request, 8192, "Field action")
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail="Content request timed out") from None
+    status, data, err = await _game_registry.remote_request(entry, "POST", path, body=raw, timeout=6.0)
+    if status != 200 or not isinstance(data, dict):
+        raise_for_upstream_error(status, data, err, action="Field action")
+    return data
 
 
 @app.post("/api/dashboard/games/{game_id}/manual-command", include_in_schema=False)
@@ -8411,7 +8565,9 @@ async def game_master(request: Request):
             if old_key in game_state and new_key not in game_state:
                 game_state[new_key] = game_state.pop(old_key)
         validated = GameSitrep(**game_state)
-        game_state = validated.model_dump(exclude_none=True)
+        # Authored content (including hidden status) does not enter cached
+        # telemetry, replays, prompt data, or the ordinary situation feed.
+        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world"})
         session_id = validated.mission_id or _active_session
         if not _valid_session_id(session_id):
             raise ValueError("Invalid session identifier")
@@ -8426,6 +8582,13 @@ async def game_master(request: Request):
             stats["parse_failures"] = stats.get("parse_failures", 0) + 1
         # Preserve the game client's expected empty command batch shape.
         return _sanitize_response(empty_response())
+
+    # Display names belong to the authenticated map, not model prompts or replays.
+    player_names = {}
+    for player in game_state.get("players", []):
+        name = player.pop("name", "")
+        if name:
+            player_names[player["player_id"]] = name
 
     # Warn when players are reported but none have valid positions
     _sitrep_players = game_state.get("players", [])
@@ -8447,9 +8610,32 @@ async def game_master(request: Request):
     async with _state_lock:
         if _resetting or epoch != _session_epoch:
             return _game_command_batch(empty_response())
-        game_history.append({"timestamp": time.time(), "state": game_state})
+        report = validated.dynamic_world
+        map_scope = {"session_id": report.session_id, "terrain_id": report.terrain_id,
+                     "calibrated": report.calibrated} if report else None
+        game_history.append({"timestamp": time.time(), "state": game_state,
+                             "player_names": player_names, "map_scope": map_scope})
         delivery = _observe_delivery(session_id, _pickup_id(request), llm_enabled and player_count > 0)
         side_start = _advance_side_operations(validated.side_operations, game_state, epoch)
+        try:
+            content_sync = _dynamic_world.exchange(validated.dynamic_world)
+        except ContentError:
+            _dynamic_world.disconnect()
+            _intel_orders.observe(None, {})
+            log.warning("Dynamic World storage unavailable; legacy game loop continues")
+            content_sync = None
+        else:
+            if validated.dynamic_world is None or _dynamic_world.is_current_report(validated.dynamic_world):
+                _intel_orders.observe(validated.dynamic_world, game_state)
+
+    def with_content(batch: dict) -> dict:
+        if not _resetting and epoch == _session_epoch and _dynamic_world.is_current_report(validated.dynamic_world):
+            orders = _intel_orders.take(validated.dynamic_world)
+            if orders:
+                batch = {**batch, "commands": [*batch["commands"], *orders]}
+            if content_sync is not None and _dynamic_world.targets_current_match(content_sync):
+                batch = {**batch, "dynamic_world_sync": content_sync}
+        return batch
 
     tactical_intel = _tactical_analyzer.analyze(game_state)
     tactical_intel["weather_controls_available"] = game_state.get("weather_controls_available", True)
@@ -8487,10 +8673,10 @@ async def game_master(request: Request):
         _campaign_state.update_from_sitrep(game_state)
         # The bundled game client receives operator commands in its SITREP
         # reply. Other game clients can use the dedicated polling endpoint.
-        return _game_command_batch(await _take_pending_commands(epoch))
+        return with_content(_game_command_batch(await _take_pending_commands(epoch)))
     if delivery is None:
         log.info("No players connected — skipping LLM cycle (saving tokens)")
-        return _game_command_batch(await _take_pending_commands(epoch))
+        return with_content(_game_command_batch(await _take_pending_commands(epoch)))
 
     compact_sitrep = _build_compact_sitrep(game_state)
 
@@ -8557,7 +8743,7 @@ async def game_master(request: Request):
         reply["command_pickup_v1"] = True
     if side_start is not None:
         reply["side_operation_start"] = side_start
-    return reply
+    return with_content(reply)
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -8706,6 +8892,8 @@ async def _clear_session_state():
         pending_manual_commands.clear()
         _side_operations.invalidate()
         _command_deliveries.clear()
+        _dynamic_world.disconnect()
+        _intel_orders.reset()
     _session_histories.clear()
     _session_access_times.clear()
     _battle_plans.clear()
@@ -8729,9 +8917,14 @@ async def get_game_state():
     if not game_history:
         return {"state": None, "message": "No SITREP yet"}
     latest = game_history[-1]
+    state = latest["state"]
+    names = latest.get("player_names", {})
+    state = {**state, "players": [
+        {**player, "name": names.get(player["player_id"], "")} for player in state.get("players", [])
+    ]}
     return {"timestamp": latest["timestamp"],
             "age_seconds": round(time.time() - latest["timestamp"], 1),
-            "state": latest["state"]}
+            "state": state, **({"map_scope": latest["map_scope"]} if latest.get("map_scope") else {})}
 
 
 @app.post("/api/manual-command")

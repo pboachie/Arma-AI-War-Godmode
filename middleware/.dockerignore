@@ -16,3 +16,10 @@
 !server_manager.py
 !rcon_client.py
 !a2s_client.py
+!arland-map.NOTICE.md
+!arland-map.png
+!dynamic_world.py
+!field-intelligence.html
+!field-intelligence.js
+!intel_orders.py
+!terrain_maps.py

@@ -38,6 +38,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
 
     PUBLIC_ROUTES = {
         ("GET", "/health"), ("HEAD", "/health"), ("GET", "/dashboard"),
+        ("GET", "/dashboard/field-intelligence"),
     }
     GAME_ROUTES = {
         ("POST", "/api/game-master"), ("GET", "/api/pending-commands"),

@@ -104,6 +104,19 @@ The hub forwards reads and actions only to that selected game. Dynamic World
 1.1.0 requires Core 1.0.11. Custom scenarios that do not negotiate the runtime
 keep their legacy automation.
 
+An occupied authored hold counts toward the engine's roster-dependent hold limit.
+The Director waits without replacing the authored objective and retries admission
+when the slot frees. This is separate from the total Director activity budget.
+
+Dynamic World 1.1.1 can add `native_ai_tracks` to an authenticated game report.
+The selected game's Field Intel response exposes this array only for a fresh,
+calibrated match. Each row contains `track_id`, `side`, `faction`, and
+`position` as east, altitude, north. These are nearby native AI observations
+relative to the nearest sampled player faction, not commandable squads. They
+are excluded from ordinary state, prompts, and Director replays. There is no
+complete-world census. The addon caps each report to eight nearby samples and
+64 tracks, and rotates through separated player locations over successive reports.
+
 The existing admin key protects these routes. The game key cannot author
 settings or see the dashboard. Use `GET /api/dashboard/director` for the view:
 

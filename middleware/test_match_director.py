@@ -231,6 +231,42 @@ def test_content_and_stale_session_dont_borrow_manual_placement_or_scope(directo
         assert frames(client) == [] and view(client)["live"] is None
 
 
+@pytest.mark.parametrize("population", [1, 4])
+def test_authored_hold_reserves_native_roster_capacity_then_releases_it(director_app, population):
+    module, _ = director_app
+    with TestClient(module.app) as client:
+        draft = save(client, "arland", x=1400, z=3200)
+        assert content_action(client, draft, "stage").is_success
+        players = roster("arland", (population, 0))
+        world = report("arland")
+        manual = sitrep(client, world, extension(world), players=players)["dynamic_world_sync"]
+        assert manual["node_id"] == draft["node_id"]
+        mode(client, "auto")
+        active = next_report(manual, "active")
+        result = sitrep(client, active, extension(active), players=players)
+        if population == 1:
+            assert result == EMPTY_BATCH
+            assert view(client)["log"][0]["reason"] == "hold_capacity_in_use"
+            assert not view(client)["proposals"]
+            expired = next_report(manual, "expired")
+            result = sitrep(client, expired, extension(expired), players=players)
+        assert result["dynamic_world_sync"]["node"]["kind"] == "hold_zone"
+        assert result["dynamic_world_sync"]["node_id"] != draft["node_id"]
+
+
+def test_unknown_active_node_reserves_a_hold_slot_but_an_unknown_hidden_node_does_not(director_app):
+    module, _ = director_app
+    with TestClient(module.app) as client:
+        mode(client, "auto")
+        player = roster("arland")
+        metadata = {"node_id": "a" * 32, "progress_pct": 0}
+        active = report("arland", nodes=[{**metadata, "state": "active"}])
+        assert sitrep(client, active, extension(active), players=player) == EMPTY_BATCH
+        assert view(client)["log"][0]["reason"] == "hold_capacity_in_use"
+        hidden = report("arland", nodes=[{**metadata, "state": "hidden"}])
+        assert sitrep(client, hidden, extension(hidden), players=player)["dynamic_world_sync"]["node"]["kind"] == "hold_zone"
+
+
 def test_crowd_has_separate_sector_capacity_and_local_cooldowns(director_app):
     module, _ = director_app
     with TestClient(module.app) as client:

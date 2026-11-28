@@ -5,6 +5,7 @@ const {
   WORLD,
   projectPosition,
   buildTracks,
+  scopedNativeAI,
   filterTracks,
   clusterTracks,
   objectivesFrom,
@@ -109,6 +110,21 @@ test("only living reported infantry groups can be candidates for game orders", (
     {unit_id, unit_type, strength, health_pct, position: [2300, 65, 1900]}
   ))}, 4096);
   assert.deepEqual(tracks.filter(track => track.group).map(track => track.group), ["eligible"]);
+});
+
+test("native stock AI is an observation layer scoped to the fresh calibrated match", () => {
+  const scope = {calibrated: true, session_id: "arland-a", terrain_id: "arland"};
+  const track = {track_id: "native_ai_12", side: "enemy", faction: "USSR", position: [2500, 20, 2000]};
+  const intel = {live: scope, native_ai_tracks: [track, track,
+    {...track, track_id: "out-of-scope"}, {...track, track_id: "native_ai_19", position: [9000, 5, 25]}]};
+  const rows = buildTracks(null, 4096, scopedNativeAI(intel, scope, "arland", 3));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].group, "");
+  assert.equal(rows[0].key, "native:native_ai_12");
+  assert.equal(rows[0].native, true);
+  assert.deepEqual(scopedNativeAI(intel, scope, "arland", 75), []);
+  assert.deepEqual(scopedNativeAI(intel, {...scope, session_id: "arland-b"}, "arland", 1), []);
+  assert.deepEqual(scopedNativeAI(intel, scope, "everon", 1), []);
 });
 
 test("density overview separates selected markers without losing any named tracks", () => {

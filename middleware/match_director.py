@@ -13,7 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
 from director_choice import MODEL_DEADLINE_S, model_payload, parse_choice
-from dynamic_world import ContentError, DynamicWorld, DynamicWorldReport, LIVE_SECONDS, MAX_REVISION, NodeFields
+from dynamic_world import ContentError, DynamicWorld, DynamicWorldReport, LIVE_SECONDS, MAX_REVISION, NodeFields, hold_slot_available
 from terrain_maps import TERRAINS
 
 
@@ -624,7 +624,7 @@ class MatchDirector:
         self._counts = {key: len(values) for key, values in regions.items()}
         return regions, reach
 
-    def _options(self, world, runtime, state, nodes, operator, unknown, now):
+    def _options(self, world, runtime, state, nodes, operator, unknown, unknown_active, now):
         sectors = SECTORS[world.terrain_id]
         regions, reach = self._regions(world)
         population = min(state["player_count"], len(self._players))
@@ -639,6 +639,8 @@ class MatchDirector:
         cursors = {entry.sector_id: (ident, entry) for ident, entry in nodes.items()}
         occupied = operator + [entry.node for entry in nodes.values() if self._running(entry)]
         offers = []
+        hold_available = hold_slot_available(population, occupied, unknown_active)
+        hold_deferred = False
         for sector in sectors:
             other = next(candidate for candidate in sectors if candidate.id != sector.id)
             ident, old = cursors.get(sector.id, (None, None))
@@ -652,6 +654,9 @@ class MatchDirector:
                     kind = "recovery"
             if kind == "hold_zone":
                 if self._ready_at(sector.id) > now or not regions[sector.id]:
+                    continue
+                if not hold_available:
+                    hold_deferred = True
                     continue
                 faction = min(_FACTIONS, key=lambda f: (-sum(p["faction"] == f for p in regions[sector.id]), f))
             else:
@@ -669,7 +674,8 @@ class MatchDirector:
         offers.sort(key=lambda o: (self._visits.get(o.sector.id, 0),
                                    -int(self._counts[o.sector.id] >= 3),
                                    _digest(self._scope, o.sector.id, self._visits.get(o.sector.id, 0))))
-        return (offers[:1] if population == 1 or branches else offers), "no_eligible_sector"
+        reason = "hold_capacity_in_use" if hold_deferred else "no_eligible_sector"
+        return (offers[:1] if population == 1 or branches else offers), reason
 
     @staticmethod
     def _performance_ok(runtime):
@@ -706,7 +712,8 @@ class MatchDirector:
         payload = self._record_frame(world, state["player_count"], frame_id, offers, pick)
         if not offers:
             self._last_wait = signature
-            self._note("Wait this round", wait_reason, "rules", "available")
+            label = "Waiting for an existing hold to finish" if wait_reason == "hold_capacity_in_use" else "Wait this round"
+            self._note(label, wait_reason, "rules", "available")
             return
         self._last_wait = None
         frame = self._frame = _Frame(signature, offers, pick, now + _PROPOSAL_TTL, pick)
@@ -756,14 +763,14 @@ class MatchDirector:
         self._sync_content(nodes, now)
         self._sync_public_objectives(world, nodes)
         self._update_pressure(world, state, intel or {}, now)
-        operator, unknown = outbox.operator_content(world)
+        operator, unknown, unknown_active = outbox.operator_content(world)
         self._notice = {entry.sector_id: ("queued" if entry.delivery.state in {"queued", "sent"} else
                                          "active" if entry.node.kind == "hold_zone" else "follow_up")
                         for entry in nodes.values() if self._running(entry)}
         if self.mode == "off":
             self._regions(world)
         if self.mode != "off" and now >= self._wait_until:
-            offers, wait_reason = self._options(world, runtime, state, nodes, operator, unknown, now)
+            offers, wait_reason = self._options(world, runtime, state, nodes, operator, unknown, unknown_active, now)
             signature = (world.revision, runtime.revision, state["player_count"], tuple(sorted(runtime.capabilities)),
                          tuple((o.sector.id, o.kind, o.node.faction, o.previous) for o in offers),
                          wait_reason if not offers else "")
@@ -816,11 +823,15 @@ class MatchDirector:
                 continue
             if entry.delivery.state == "sent":
                 permitted.add(ident)
-            elif (self._performance_ok(runtime) and any(p["faction"] == entry.node.faction for p in self._players.values())
-                  and (entry.node.kind != "hold_zone" or self._pressure_until.get(entry.sector_id, 0) <= now)
-                  and self._safe(entry.node, state, world, operator + [other.node for key, other in nodes.items()
-                                                                        if key != ident and self._running(other)])):
-                permitted.add(ident)
+            else:
+                occupied = operator + [other.node for key, other in nodes.items() if key != ident and self._running(other)]
+                if (entry.node.kind == "hold_zone" and
+                    (self._pressure_until.get(entry.sector_id, 0) > now or
+                     not hold_slot_available(len(self._players), occupied, unknown_active))):
+                    continue
+                if (self._performance_ok(runtime) and any(p["faction"] == entry.node.faction for p in self._players.values())
+                    and self._safe(entry.node, state, world, occupied)):
+                    permitted.add(ident)
         return permitted
 
     def _issue(self, runtime: DirectorRuntime, fields: dict, capability: str, now: float, sector_id="") -> dict:
@@ -974,7 +985,7 @@ class MatchDirector:
                 fields, sector = guidance
                 return self._issue(runtime, fields, "player_guidance", now, sector)
         if self._role_budget(runtime):
-            occupied, _ = outbox.operator_content(world)
+            occupied, _, _ = outbox.operator_content(world)
             eligible = {key: row for key, row in live.items() if row.node.kind != "recovery"
                         or "recovery" in runtime.capabilities}
             assignment = self._group_assignment(runtime, eligible, sectors, len(self._players), state, world, occupied)

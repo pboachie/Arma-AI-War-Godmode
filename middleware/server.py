@@ -40,7 +40,7 @@ from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 from dynamic_world import ContentError, DraftAction, DraftSave, DraftSuggestion, DynamicWorld, DynamicWorldReport, LIVE_SECONDS, suggest_draft
 from director_choice import DIRECTOR_PROMPT
-from intel_orders import IntelOrders, MapOrder, MapOrders
+from intel_orders import MAX_NATIVE_AI_TRACKS, IntelOrders, MapOrder, MapOrders, NativeAITrack
 from match_director import DirectorAction, DirectorRuntime, MatchDirector, SECTORS
 from operator_chat_actions import Broadcast, Chaos, COMMAND_PROMPT, EXAMPLES, Hold, NoAction, OperatorAction, SetClock, SetWeather, Waypoint, quick_action
 from side_operations import (
@@ -861,6 +861,7 @@ class GameSitrep(SitrepModel):
     side_operations: SideOperationReport | None = None
     dynamic_world: DynamicWorldReport | None = None
     director_runtime: DirectorRuntime | None = None
+    native_ai_tracks: list[NativeAITrack] | None = Field(default=None, max_length=MAX_NATIVE_AI_TRACKS)
 
     @field_validator("mission_state", mode="before")
     @classmethod
@@ -893,7 +894,7 @@ class GameSitrep(SitrepModel):
                 result[field] = [entry for entry in item[-32:] if text_field(entry)]
         return result or None
 
-    @field_validator("side_operations", "dynamic_world", "director_runtime", mode="wrap")
+    @field_validator("side_operations", "dynamic_world", "director_runtime", "native_ai_tracks", mode="wrap")
     @classmethod
     def validate_optional_extension(cls, value, handler):
         try:
@@ -7904,6 +7905,8 @@ def _chat_hold(latest: dict, action: Hold | Chaos) -> tuple[str, bool] | None:
                 and draft["node"]["faction"] == faction and delivery.get("session_id") == live["session_id"]
                 and (delivery.get("state") in ("queued", "sent") or runtime.get("state") == "active")):
             return f"{title} is already queued or active for {faction}. No duplicate queued.", False
+    if not _content_call(_dynamic_world.operator_hold_available, latest["state"].get("player_count", 0)):
+        return "No hold queued. The match's hold slots are already in use or reserved.", False
     draft = _content_call(_dynamic_world.save, DraftSave.model_validate({
         "terrain_id": live["terrain_id"],
         "node": {"kind": "hold_zone", "title": title, "faction": faction, "x": sector.anchor[0], "z": sector.anchor[1],
@@ -8830,7 +8833,7 @@ async def game_master(request: Request):
         validated = GameSitrep(**game_state)
         # Authored content (including hidden status) does not enter cached
         # telemetry, replays, prompt data, or the ordinary situation feed.
-        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world", "director_runtime"})
+        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world", "director_runtime", "native_ai_tracks"})
         session_id = validated.mission_id or _active_session
         if not _valid_session_id(session_id):
             raise ValueError("Invalid session identifier")
@@ -8893,7 +8896,7 @@ async def game_master(request: Request):
         try:
             current = not (write_mode and stale_director) and _dynamic_world.observe(report, director_confirmed=opted_in)
             if current or report is None:
-                _intel_orders.observe(report, game_state)
+                _intel_orders.observe(report, game_state, validated.native_ai_tracks)
                 if not stale_director:
                     opted_in = _director.observe(report, runtime, game_state, source_time)
             if current:

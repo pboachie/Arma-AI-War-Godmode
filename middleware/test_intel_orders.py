@@ -54,6 +54,27 @@ def test_control_is_admin_only_and_only_for_current_engine_squads(dynamic_app):
             assert order(client, **invalid).status_code == 422
 
 
+def test_native_ai_is_scoped_map_intelligence_not_a_game_command_or_model_input(dynamic_app):
+    module = dynamic_app()
+    with TestClient(module.app) as client:
+        world = report("arland")
+        track = {"track_id": "native_ai_1", "side": "enemy", "faction": "FIA", "position": [2840, 65, 1650]}
+        outside = {**track, "track_id": "native_ai_2", "position": [5000, 5, 100]}
+        assert game(client, world, [unit()], native_ai_tracks=[track, track, outside]) == EMPTY_BATCH
+        assert state(client)["native_ai_tracks"] == [track]
+        assert state(client)["live"]["groups"] == ["map-squad"]
+        assert order(client, group_id="native_ai_1").status_code == 409
+        assert client.get(INTEL, headers=GAME_HEADER).status_code == 401
+        latest = client.get("/api/game-state", headers=ADMIN_HEADER).json()["state"]
+        assert "native_ai_tracks" not in latest and "native_ai_1" not in str(module.game_history)
+        assert "native_ai_1" not in module._build_compact_sitrep(module.game_history[-1]["state"])
+        assert game(client, world, native_ai_tracks=[{**track, "side": "not-a-side"}]) == EMPTY_BATCH
+        assert "native_ai_tracks" not in state(client)
+        assert game(client, report("everon", "match-b")) == EMPTY_BATCH
+        assert game(client, world, native_ai_tracks=[track]) == EMPTY_BATCH
+        assert "native_ai_tracks" not in state(client)
+
+
 def test_scoped_order_dispatches_once_with_model_off_and_does_not_claim_arrival(dynamic_app):
     with TestClient(dynamic_app().app) as client:
         world = report("arland")

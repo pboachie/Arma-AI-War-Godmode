@@ -16,6 +16,17 @@ _GROUP_ID = r"^[a-zA-Z0-9_.:-]{1,64}$"
 ORDER_TYPES = ("move", "defend", "patrol")
 MAX_QUEUED = 12
 DISPATCH_PER_REPORT = 4
+MAX_NATIVE_AI_TRACKS = 64
+
+
+class NativeAITrack(BaseModel):
+    """Match-local stock AI observation. A track ID is not a squad command ID."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    track_id: str = Field(pattern=r"^native_ai_[1-9][0-9]{0,9}$")
+    side: Literal["friendly", "enemy"]
+    faction: Literal["US", "USSR", "FIA"]
+    position: list[float] = Field(min_length=3, max_length=3)
 
 
 class _OrderTarget(BaseModel):
@@ -51,6 +62,7 @@ class IntelOrders:
         self._clock = clock
         self._report: DynamicWorldReport | None = None
         self._seen = 0.0
+        self._native_ai_tracks: list[dict] | None = None
         self._groups: set[str] = set()
         self._orders: OrderedDict[str, dict] = OrderedDict()
 
@@ -64,10 +76,12 @@ class IntelOrders:
             if row["state"] == "queued" and (row["scope"] != scope or now >= row["expires_at"]):
                 row["state"] = "stale"
 
-    def observe(self, report: DynamicWorldReport | None, state: dict):
+    def observe(self, report: DynamicWorldReport | None, state: dict,
+                native_ai_tracks: list[NativeAITrack] | None = None):
         previous_scope = self._scope(self._recent())
         self._report = report if report and report.calibrated else None
         self._groups = set()
+        self._native_ai_tracks = None
         scope = self._scope(self._report)
         # A late report must not revive a queue whose live telemetry had lapsed,
         # even if no dashboard polled during the gap.
@@ -75,6 +89,14 @@ class IntelOrders:
         if self._report is None:
             return
         self._seen = self._clock()
+        if native_ai_tracks is not None:
+            min_x, min_z, max_x, max_z = TERRAINS[self._report.terrain_id].extent
+            bounded = {}
+            for track in native_ai_tracks:
+                x, _, z = track.position
+                if min_x <= x <= max_x and min_z <= z <= max_z and (x != 0 or z != 0):
+                    bounded.setdefault(track.track_id, track.model_dump())
+            self._native_ai_tracks = list(bounded.values())
         # The two sets come from Core's SquadManager. On Conflict, VehicleManager
         # entries are appended to enemy_units with unit_type=vehicle, not squads.
         for unit in state.get("friendly_units", []) + state.get("enemy_units", []):
@@ -85,6 +107,7 @@ class IntelOrders:
 
     def reset(self):
         self._report = None
+        self._native_ai_tracks = None
         self._groups.clear()
         self._orders.clear()
 
@@ -178,4 +201,5 @@ class IntelOrders:
             "live": {"session_id": live.session_id, "terrain_id": live.terrain_id,
                      "groups": sorted(self._groups), "orders": ORDER_TYPES} if live else None,
             "orders": [self._public(row) for row in list(self._orders.values())[-12:][::-1]],
+            **({"native_ai_tracks": self._native_ai_tracks} if live and self._native_ai_tracks is not None else {}),
         }

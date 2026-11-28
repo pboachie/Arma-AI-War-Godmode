@@ -49,7 +49,14 @@
     return {east, north, altitude, x: east, y: span - north};
   }
 
-  function buildTracks(state, worldSize = WORLD) {
+  function scopedNativeAI(intel, scope, terrain, age, offline = false) {
+    const live = intel?.live;
+    return scope?.calibrated === true && live?.session_id && live.session_id === scope.session_id
+      && live.terrain_id === scope.terrain_id && scope.terrain_id === terrain && freshness(age, offline) === "live"
+      ? array(intel.native_ai_tracks) : [];
+  }
+
+  function buildTracks(state, worldSize = WORLD, nativeAI = []) {
     // Older Conflict reports put VehicleManager rows in enemy_units. The explicit
     // vehicle layer wins when both sources report the same object.
     const friendly = array(state?.friendly_units);
@@ -117,6 +124,18 @@
           notes: clean(row.notes, 180),
         });
       }
+    }
+    for (const row of array(nativeAI)) {
+      if (!row || typeof row.track_id !== "string" || !/^native_ai_[1-9][0-9]{0,9}$/.test(row.track_id)
+          || !["friendly", "enemy"].includes(row.side) || !["US", "USSR", "FIA"].includes(row.faction)) continue;
+      const position = projectPosition(row.position, worldSize);
+      if (!position || (position.east === 0 && position.north === 0)) continue;
+      const key = "native:" + row.track_id;
+      if (!tracks.has(key)) tracks.set(key, {
+        key, id: row.track_id, kind: row.side, name: row.faction + " native AI",
+        faction: row.faction, details: KINDS[row.side] + " · Observation only",
+        unitType: "Native AI", group: "", native: true, heading: null, healthPct: null, trail: [], ...position,
+      });
     }
     return [...tracks.values()];
   }
@@ -271,7 +290,7 @@
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-      WORLD, projectPosition, buildTracks, filterTracks, clusterTracks, objectivesFrom,
+      WORLD, projectPosition, buildTracks, scopedNativeAI, filterTracks, clusterTracks, objectivesFrom,
       activityFrom, executionSummaryFrom, terrainConfigFor, isAllowedDashboardPath,
       freshness, formatTime, formatDuration, normalizeHeading,
     };
@@ -421,6 +440,7 @@
   async function refreshIntel() {
     if (!session?.unlocked || !currentGame()?.configured) return;
     const attempt = ++intelSerial;
+    const hadNativeTracks = Array.isArray(fieldIntel?.native_ai_tracks);
     try {
       const value = await requestField("intel");
       if (attempt !== intelSerial) return;
@@ -429,7 +449,8 @@
       if (attempt !== intelSerial || error.name === "AbortError") return;
       fieldIntel = undefined;
     }
-    tactics?.refresh();
+    if (hadNativeTracks || Array.isArray(fieldIntel?.native_ai_tracks)) syncTracksAndMap(false);
+    else tactics?.refresh();
   }
 
   function queueMapOrders(payload) {
@@ -645,12 +666,15 @@
       : "";
   }
 
-  function syncTracksAndMap() {
-    tracks = mapMismatch() ? [] : buildTracks(gameSnapshot()?.state, activeTerrain.size_m);
+  function syncTracksAndMap(panels = true) {
+    const native = scopedNativeAI(fieldIntel, mapScope(), activeTerrain.id, reportAge(), currentSnap?.reachability !== "online");
+    tracks = mapMismatch() ? [] : buildTracks(gameSnapshot()?.state, activeTerrain.size_m, native);
     tactics?.refresh();
     renderTrackViews();
-    author?.sync();
-    director?.sync();
+    if (panels) {
+      author?.sync();
+      director?.sync();
+    }
     scheduleDraw();
   }
 
@@ -847,7 +871,7 @@
         }
         const pin = svgNode("g", {
           transform: "translate(" + track.x + " " + track.y + ")",
-          class: "map-pin " + track.kind,
+          class: "map-pin " + track.kind + (track.native ? " native" : ""),
           role: "button",
           tabindex: "0",
           "aria-label": KINDS[track.kind] + ": " + track.name + (track.heading !== null ? " · heading " + showHeading(track.heading) : ""),
@@ -1003,8 +1027,10 @@
     const list = filteredTracks();
     const connected = gameSnapshot()?.state?.player_count;
     const missing = Number.isInteger(connected) ? Math.max(0, connected - counts.player) : 0;
+    const native = list.filter(track => track.native).length;
     byId("track-count").textContent = (mapReady ? list.length + " plotted" : tracks.length + " reported")
-      + (missing && !mapMismatch() ? " · " + missing + " player" + (missing === 1 ? "" : "s") + " unlocated" : "");
+      + (missing && !mapMismatch() ? " · " + missing + " player" + (missing === 1 ? "" : "s") + " unlocated" : "")
+      + (native ? " · " + native + " native" : "");
     byId("roster-count").textContent = list.length + " / " + tracks.length;
     const picker = byId("track-picker");
     picker.replaceChildren(new Option("Choose a track", ""), ...list.map(t => new Option(KINDS[t.kind] + " · " + t.name, t.key)));

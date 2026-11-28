@@ -8,6 +8,8 @@ Start with the [Linux middleware installer](../README.md#start-the-middleware-on
 2. Select a game in **Fleet** and check that its latest report is fresh. Its map, Sitrep, AI Ops, Author, and controls all stay in the same unlocked dashboard. **AI Ops** separates planned decisions from what the game reports it executed.
 3. Open **Tracks** for the roster and use the map's **Filters** to search or show mounted players. Select a track to see reported vehicle and seat details and the player's movement trail. The cyan **Player heading** cone shows reported facing. It is not field of view, and there is no cone when heading is missing. **Focus players** can reveal players hidden by those filters. Players without reported coordinates are counted as unlocated, not drawn at a guessed position.
 
+When the game reports stock AI observations, dashed markers show those units on the current match only. They can be inspected but don't accept commands or enter the Game Master's model context.
+
 Everon Conflict and Relay Rush both run on Everon. Switching between them keeps the terrain and changes the tracks, objective feed, and write target. Arland uses color relief drawn from the stock engine terrain. Choose **Reduced color** under **Filters** for the original Arland relief or muted Everon satellite. Other terrains can use a correctly sized metric grid. Keep the admin dashboard private even if the game is public.
 
 ## Run a fleet from one dashboard

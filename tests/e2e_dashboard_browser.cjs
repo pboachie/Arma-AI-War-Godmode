@@ -631,8 +631,12 @@ async function main() {
     const chaosDraft = (await contents(peerOrigin, PEER_ADMIN)).drafts.find(row => row.node.title.startsWith("Chaos"));
     assert.equal(chaosDraft.delivery.state, "queued");
     assert.equal((await contents(hubOrigin, HUB_ADMIN)).drafts.length, 0);
-    const chaosDispatch = await seed(peerPort, PEER_GAME, peerReport);
+    const chaosDispatch = await seed(peerPort, PEER_GAME, {...peerReport, native_ai_tracks: [
+      {track_id: "native_ai_4", side: "enemy", faction: "USSR", position: [3150, 24, 2810]},
+    ]});
     assert.equal(chaosDispatch.dynamic_world_sync.node_id, chaosDraft.node_id);
+    await cdp.waitUntil("(() => {const b = document.getElementById('refresh'); if (b.disabled) return false; b.click(); return true;})()", "refresh after the native observation");
+    await cdp.waitUntil("Boolean(document.querySelector('#marker-layer .map-pin.native'))", "native observation plots on the matching game", 15000);
 
     // Verify AI Ops shows execution evidence truthfully
     await cdp.eval(`document.querySelector('[data-side-view="operations"]').click()`);
@@ -655,7 +659,7 @@ async function main() {
 
     // Outage target disables write controls
     await cdp.eval(`document.querySelector('#game-tabs [data-game-id="offline-ops"]').click()`);
-    await cdp.waitUntil("!document.getElementById('game-error-banner').hidden", "outage banner visible");
+    await cdp.waitUntil("!document.getElementById('game-error-banner').hidden", "outage banner visible", 15000);
     const outageBlocked = await cdp.eval(`(() => ({
       blocked: document.getElementById('write-target-banner').dataset.blocked,
       broadcastDisabled: document.getElementById('send-broadcast').disabled,

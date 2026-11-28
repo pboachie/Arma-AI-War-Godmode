@@ -98,6 +98,20 @@ def test_start_the_caos_creates_one_queued_native_hold_without_a_model(dynamic_a
         assert snapshot(client)["drafts"][0]["runtime"]["state"] == "active"
 
 
+def test_chat_does_not_save_an_extra_hold_when_the_current_slots_are_reserved(dynamic_app):
+    world = report("arland", "chat-full")
+    with TestClient(dynamic_app().app) as client:
+        assert sitrep(client, world) == EMPTY_BATCH
+        existing = save(client, "arland", title="Already queued hold")
+        assert action(client, existing, "activate", "chat-full").json()["status"] == "queued"
+        result = post(client, "/api/dashboard/chat", {
+            "messages": [{"role": "user", "text": "Start the chaos"}], "mode": "command",
+            "match": {"mission_id": "legacy-mission", "dynamic_session_id": "chat-full"},
+        }).json()
+        assert result["queued"] is False and "hold slots" in result["reply"]
+        assert [draft["node_id"] for draft in snapshot(client)["drafts"]] == [existing["node_id"]]
+
+
 def test_maps_and_author_routes_are_admin_only(dynamic_app):
     with TestClient(dynamic_app().app) as client:
         for path in (REGISTRY, CONTENT, CONTENT + "/secrets"):

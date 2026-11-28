@@ -690,7 +690,7 @@ class RegistryManager:
         if slots is None:
             slots = self._remote_slots[entry.base_url] = asyncio.Semaphore(3)
         try:
-            async with slots, httpx.AsyncClient(**client_kwargs) as client:
+            async with asyncio.timeout(timeout), slots, httpx.AsyncClient(**client_kwargs) as client:
                 async with client.stream(method, path, headers=headers, content=body) as resp:
                     if 300 <= resp.status_code < 400:
                         return 502, None, "Upstream redirect rejected"
@@ -700,7 +700,7 @@ class RegistryManager:
                             return 502, None, "Upstream response exceeded size limit"
                         buf.extend(chunk)
                     status = resp.status_code
-        except httpx.TimeoutException:
+        except (TimeoutError, httpx.TimeoutException):
             return 504, None, "Target middleware timed out"
         except httpx.HTTPError:
             return 502, None, "Target middleware is unreachable"

@@ -186,6 +186,12 @@ class _Saved(_Data):
     director_revision: _Revision = 0
 
 
+def hold_slot_available(population: int, occupied: list[NodeFields], unknown_active: int = 0) -> bool:
+    # Mirror the native dynamic-world hold limit, including on empty servers.
+    limit = 4 if population >= 28 else 3 if population >= 12 else 2 if population >= 4 else 1
+    return sum(node.kind == "hold_zone" for node in occupied) + unknown_active < limit
+
+
 class ContentError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -444,27 +450,39 @@ class DynamicWorld:
     def director_nodes(self, report: DynamicWorldReport) -> dict[str, DirectorNode]:
         return dict(self._load().director_nodes) if self.is_current_report(report) else {}
 
-    def operator_content(self, report: DynamicWorldReport) -> tuple[list[NodeFields], int]:
-        """Private scheduling input. Never serialize authored geometry into Director traces."""
+    def operator_content(self, report: DynamicWorldReport) -> tuple[list[NodeFields], int, int]:
+        """Private scheduling input: known reservations, unknown live nodes, and unknown active nodes."""
         if not self.is_current_report(report):
-            return [], 0
+            return [], 0, 0
         data = self._load()
         occupied = [draft.node for node_id, draft in data.drafts.items() if draft.terrain_id == report.terrain_id and (
             self._running(node_id, draft) or self._unacked(draft)
             or (draft.stage and draft.stage.after_session != report.session_id)
         )]
-        unknown = 0
+        unknown = unknown_active = 0
         for node in report.nodes:
             if node.state not in _LIVE_STATES or node.node_id in data.drafts:
                 continue
             entry = data.director_nodes.get(node.node_id)
             if entry is None:
                 unknown += 1
+                # Unresolved active nodes may be holds. Hidden nodes cannot be.
+                unknown_active += node.state == "active"
             elif not entry.outcome and not self._director_running(entry):
                 # A late game snapshot can occupy a zone without proving that
                 # the missing receipt belonged to us or unlocking its branch.
                 occupied.append(entry.node)
-        return occupied, unknown
+        return occupied, unknown, unknown_active
+
+    def operator_hold_available(self, population: int) -> bool:
+        """Check the same hold capacity as the automatic planner before opening a chat objective."""
+        report = self._recent()
+        if report is None or not report.calibrated:
+            return False
+        occupied, _, unknown_active = self.operator_content(report)
+        occupied.extend(entry.node for entry in self.director_nodes(report).values()
+                        if entry.delivery.session_id == report.session_id and self._director_running(entry))
+        return hold_slot_available(population, occupied, unknown_active)
 
     def queue_director(self, report: DynamicWorldReport, sector_id: str, node: NodeFields, *,
                        expected_node: str | None, recovery: bool, requires_auto: bool) -> str:

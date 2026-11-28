@@ -221,7 +221,10 @@ class _Directive:
 class MatchDirector:
     """Single-worker state. No game/report method awaits provider work."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, model_deadline_s=MODEL_DEADLINE_S):
+        if not 1 <= model_deadline_s <= 15:
+            raise ValueError("Director model deadline must be within 1 to 15 seconds")
+        self._model_deadline_s = model_deadline_s
         self._clock = clock
         self.mode: Mode = "off"
         self.model_task: asyncio.Task | None = None
@@ -680,7 +683,7 @@ class MatchDirector:
 
     async def _ask(self, frame: _Frame, payload: str, pick_model):
         try:
-            async with asyncio.timeout(MODEL_DEADLINE_S):
+            async with asyncio.timeout(self._model_deadline_s):
                 response = await pick_model(payload)
             result = parse_choice(response, {ident: offer.kind for ident, offer in frame.offers.items()})
         except Exception:
@@ -715,7 +718,7 @@ class MatchDirector:
         if (pick_model and len(offers) > 1 and now - self._last_model_at >= _MODEL_INTERVAL
                 and (not self.model_task or self.model_task.done())):
             self._last_model_at = now
-            frame.model_until = now + MODEL_DEADLINE_S
+            frame.model_until = now + self._model_deadline_s
             self.model_task = asyncio.create_task(self._ask(frame, payload, pick_model))
 
     def _resolve_frame(self, frame, now) -> bool:

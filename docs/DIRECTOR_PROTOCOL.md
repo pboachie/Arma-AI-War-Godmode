@@ -16,7 +16,9 @@ issues arbitrary gameplay commands or coordinates.
 
 The same deterministic, event-driven planner runs with no model. New decisions
 use the current report, active tasks and available budget. Never hold up a game
-request to wait on a model. Discard late or invalid model answers. The default
+request to wait on a model. Discard late or invalid model answers.
+Set `GODMODE_DIRECTOR_MODEL_DEADLINE_S` for a slower provider (1–15 seconds,
+default 2). Model work remains asynchronous. The default
 mode is **Off** unless the compatible game middleware is configured with
 `GODMODE_DIRECTOR_START_MODE`. **Observe** runs the planner without applying decisions.
 **Assist** lets an operator apply a reviewed suggestion. **Auto** applies

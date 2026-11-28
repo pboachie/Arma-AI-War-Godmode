@@ -3934,7 +3934,7 @@ _summary_jobs: set[asyncio.Task] = set()
 _side_operations = SideOperationLoop()
 _dynamic_world = DynamicWorld(_STATE_DIR / "dynamic_world_state" / "drafts.json", _read_state_json, _write_state_json)
 _intel_orders = IntelOrders()
-_director = MatchDirector()
+_director = MatchDirector(model_deadline_s=float(os.getenv("GODMODE_DIRECTOR_MODEL_DEADLINE_S", "2")))
 _director_start_mode = os.getenv("GODMODE_DIRECTOR_START_MODE", "off").strip().lower()
 if _director_start_mode not in {"off", "observe", "assist", "auto"}:
     raise ValueError("GODMODE_DIRECTOR_START_MODE must be off, observe, assist, or auto")

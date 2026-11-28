@@ -410,9 +410,12 @@ def test_active_director_invalidates_ready_pickup_and_preserves_manual_commands(
 
 def test_environment_start_mode_is_explicit_opt_in(runtime, monkeypatch):
     monkeypatch.setenv("GODMODE_DIRECTOR_START_MODE", "auto")
-    with TestClient(runtime().app) as client:
+    monkeypatch.setenv("GODMODE_DIRECTOR_MODEL_DEADLINE_S", "10")
+    module = runtime()
+    with TestClient(module.app) as client:
         assert view(client)["mode"] == "auto"
         assert view(client)["live"] is None
+        assert module._director._model_deadline_s == 10
 
 
 @pytest.mark.parametrize("case", ["valid", "invalid", "deadline", "wait", "stale"])

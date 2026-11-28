@@ -23,3 +23,5 @@
 !field-intelligence.js
 !intel_orders.py
 !terrain_maps.py
+!director_choice.py
+!match_director.py

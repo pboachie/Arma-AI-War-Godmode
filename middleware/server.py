@@ -40,6 +40,8 @@ from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 from dynamic_world import ContentError, DraftAction, DraftSave, DraftSuggestion, DynamicWorld, DynamicWorldReport, suggest_draft
 from intel_orders import IntelOrders, MapOrder
+from director_choice import DIRECTOR_PROMPT
+from match_director import DirectorAction, DirectorRuntime, MatchDirector
 from side_operations import (
     SIDE_OPERATION_PROMPT,
     SideOperationDecision,
@@ -856,6 +858,7 @@ class GameSitrep(SitrepModel):
     mission_state: dict | None = None
     side_operations: SideOperationReport | None = None
     dynamic_world: DynamicWorldReport | None = None
+    director_runtime: DirectorRuntime | None = None
 
     @field_validator("mission_state", mode="before")
     @classmethod
@@ -888,7 +891,7 @@ class GameSitrep(SitrepModel):
                 result[field] = [entry for entry in item[-32:] if text_field(entry)]
         return result or None
 
-    @field_validator("side_operations", "dynamic_world", mode="wrap")
+    @field_validator("side_operations", "dynamic_world", "director_runtime", mode="wrap")
     @classmethod
     def validate_optional_extension(cls, value, handler):
         try:
@@ -3931,6 +3934,11 @@ _summary_jobs: set[asyncio.Task] = set()
 _side_operations = SideOperationLoop()
 _dynamic_world = DynamicWorld(_STATE_DIR / "dynamic_world_state" / "drafts.json", _read_state_json, _write_state_json)
 _intel_orders = IntelOrders()
+_director = MatchDirector()
+_director_start_mode = os.getenv("GODMODE_DIRECTOR_START_MODE", "off").strip().lower()
+if _director_start_mode not in {"off", "observe", "assist", "auto"}:
+    raise ValueError("GODMODE_DIRECTOR_START_MODE must be off, observe, assist, or auto")
+_director.mode = _director_start_mode
 _side_operation_task: asyncio.Task | None = None
 
 
@@ -4008,7 +4016,7 @@ def _track_summary(job: asyncio.Task) -> asyncio.Task:
 
 
 async def _cancel_session_work() -> None:
-    pending = {*_inflight_calls.values(), *_summary_jobs, _background_llm_task, _side_operation_task}
+    pending = {*_inflight_calls.values(), *_summary_jobs, _background_llm_task, _side_operation_task, _director.model_task}
     tasks = [task for task in pending if task is not None and not task.done() and task is not asyncio.current_task()]
     for task in tasks:
         task.cancel()
@@ -7729,6 +7737,33 @@ async def dashboard_intel_order(request: Request):
         return _content_call(_intel_orders.queue, order)
 
 
+@app.get("/api/dashboard/director", include_in_schema=False)
+async def dashboard_director():
+    return _director.view()
+
+
+@app.get("/api/dashboard/director/replay", include_in_schema=False)
+async def dashboard_director_replay():
+    return _director.replay()
+
+
+@app.post("/api/dashboard/director/action", include_in_schema=False)
+async def dashboard_director_action(request: Request):
+    epoch = _session_epoch
+    action = await _read_content_request(request, DirectorAction, "Select a valid Director action.")
+    async with _state_lock:
+        if _resetting or epoch != _session_epoch:
+            raise HTTPException(status_code=409, detail="The match was reset.")
+        result = _content_call(_director.action, action)
+        if action.root.action == "set_mode" and _director.writing:
+            # Core 1.0.11 can pick up a previously staged batch on its short poll.
+            # Invalidate that legacy destination when taking control.
+            _command_deliveries.clear()
+            if _background_llm_task and not _background_llm_task.done():
+                _background_llm_task.cancel()
+        return result
+
+
 class _OperatorChatMessage(BaseModel):
     model_config = {"extra": "forbid"}
     role: Literal["user", "assistant"]
@@ -7960,12 +7995,15 @@ _FIELD_READS = {
     "content": ("/api/dashboard/content", dashboard_content),
     "secrets": ("/api/dashboard/content/secrets", dashboard_content_secrets),
     "intel": ("/api/dashboard/intel", dashboard_intel),
+    "director": ("/api/dashboard/director", dashboard_director),
+    "director-replay": ("/api/dashboard/director/replay", dashboard_director_replay),
 }
 _FIELD_WRITES = {
     "drafts": ("/api/dashboard/content/drafts", dashboard_content_save),
     "action": ("/api/dashboard/content/action", dashboard_content_action),
     "suggest": ("/api/dashboard/content/suggest", dashboard_content_suggest),
     "order": ("/api/dashboard/intel/order", dashboard_intel_order),
+    "director-action": ("/api/dashboard/director/action", dashboard_director_action),
 }
 
 
@@ -8061,6 +8099,14 @@ async def dashboard_game_reset(game_id: str):
 
 
 # Background task: runs the LLM pipeline without blocking game requests.
+async def _pick_director_offer(payload: str) -> str:
+    # MatchDirector owns the short logical deadline and never awaits this
+    # callback in the game request. Use only the configured provider/gates.
+    messages = [SystemMessage(content=DIRECTOR_PROMPT), HumanMessage(content=payload)]
+    async with _get_llm_semaphore():
+        return _provider_response_text(await _invoke_llm_with_retry(_get_llm(), messages, caller_label="match_director"))
+
+
 _background_llm_task: Optional[asyncio.Task] = None
 
 
@@ -8110,12 +8156,13 @@ async def _choose_side_operation(
         _side_operations.resolve(decision, choice if current else 0)
 
 
-def _advance_side_operations(report: SideOperationReport | None, game_state: dict, epoch: int) -> dict | None:
+def _advance_side_operations(report: SideOperationReport | None, game_state: dict, epoch: int,
+                             *, can_start: bool = True) -> dict | None:
     """Observe this authenticated report and atomically consume at most one reply."""
     global _side_operation_task
     campaign_id = _campaign_state.campaign_id
     scope = (game_state["mission_id"], campaign_id, epoch)
-    if not _side_operations.observe(report, scope, can_start=_llm_enabled() and game_state["player_count"] > 0):
+    if not _side_operations.observe(report, scope, can_start=can_start and _llm_enabled() and game_state["player_count"] > 0):
         return None
     start = _side_operations.take_start()
     if start is None and (_side_operation_task is None or _side_operation_task.done()):
@@ -8531,6 +8578,15 @@ async def _process_sitrep_background(
         log.error("Background SITREP error: %s", _provider_error_label(e))
 
 
+def _capture_match_intel(game_state: dict) -> dict:
+    intel = _tactical_analyzer.analyze(game_state)
+    intel["weather_controls_available"] = game_state.get("weather_controls_available", True)
+    _adaptive_pacing.update(game_state)
+    intel["adaptive_pacing"] = _adaptive_pacing.get_pacing_context()
+    intel["campaign_briefing"] = _campaign_state.get_campaign_briefing()
+    return intel
+
+
 @app.post("/api/game-master")
 async def game_master(request: Request):
     global _background_llm_task
@@ -8567,7 +8623,7 @@ async def game_master(request: Request):
         validated = GameSitrep(**game_state)
         # Authored content (including hidden status) does not enter cached
         # telemetry, replays, prompt data, or the ordinary situation feed.
-        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world"})
+        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world", "director_runtime"})
         session_id = validated.mission_id or _active_session
         if not _valid_session_id(session_id):
             raise ValueError("Invalid session identifier")
@@ -8615,35 +8671,71 @@ async def game_master(request: Request):
                      "calibrated": report.calibrated} if report else None
         game_history.append({"timestamp": time.time(), "state": game_state,
                              "player_names": player_names, "map_scope": map_scope})
-        delivery = _observe_delivery(session_id, _pickup_id(request), llm_enabled and player_count > 0)
-        side_start = _advance_side_operations(validated.side_operations, game_state, epoch)
+        source_time = validated.mission_time_seconds if "mission_time_seconds" in validated.model_fields_set else None
+        runtime = validated.director_runtime
+        opted_in = _director.can_observe(report, runtime, session_id, source_time)
+        advertised = opted_in
+        known = _director.matches_session(report)
+        stale_director = (not _director.accepts_source(report, session_id, source_time)
+                          or (known and runtime is not None and not opted_in))
+        write_mode = _director.mode in {"assist", "auto"}
+        director_sync = content_sync = None
+        tactical_intel = None
+        blocked_groups = set()
+        current = False
         try:
-            content_sync = _dynamic_world.exchange(validated.dynamic_world)
+            current = not (write_mode and stale_director) and _dynamic_world.observe(report, director_confirmed=opted_in)
+            if current or report is None:
+                _intel_orders.observe(report, game_state)
+                if not stale_director:
+                    opted_in = _director.observe(report, runtime, game_state, source_time)
+            if current:
+                permitted = set()
+                if opted_in:
+                    tactical_intel = _capture_match_intel(game_state)
+                    permitted = _director.plan(report, runtime, game_state, _dynamic_world,
+                                               _pick_director_offer if _llm_enabled() else None,
+                                               intel=tactical_intel)
+                content_sync = _dynamic_world.relay(report, director_nodes=permitted)
+                if opted_in:
+                    _director.observe_manual(_intel_orders.recent_manual_groups(report))
+                    manual_groups = _intel_orders.queued_groups(report) | _pending_manual_groups()
+                    director_sync = _director.directive(report, runtime, game_state, _dynamic_world, manual_groups)
+                    blocked_groups = _director.block_manual(manual_groups)
         except ContentError:
             _dynamic_world.disconnect()
             _intel_orders.observe(None, {})
+            _director.observe(None, None, game_state, None)
+            current = advertised = known = False
             log.warning("Dynamic World storage unavailable; legacy game loop continues")
-            content_sync = None
-        else:
-            if validated.dynamic_world is None or _dynamic_world.is_current_report(validated.dynamic_world):
-                _intel_orders.observe(validated.dynamic_world, game_state)
+            content_sync = director_sync = None
+        director_owns = write_mode and (known or advertised)
+        delivery = _observe_delivery(session_id, _pickup_id(request),
+                                     llm_enabled and player_count > 0 and not director_owns)
+        if director_owns and current and _background_llm_task and not _background_llm_task.done():
+            _background_llm_task.cancel()
+        side_start = (None if director_owns and not current else _advance_side_operations(
+            validated.side_operations, game_state, epoch, can_start=not director_owns,
+        ))
+        operator_batch = _drain_pending_commands(blocked_groups) if director_owns and current else empty_response()
+
+    if director_owns and not current:
+        # Do not let an out-of-order report feed the next Director decision.
+        return _game_command_batch(empty_response())
 
     def with_content(batch: dict) -> dict:
-        if not _resetting and epoch == _session_epoch and _dynamic_world.is_current_report(validated.dynamic_world):
-            orders = _intel_orders.take(validated.dynamic_world)
+        if not _resetting and epoch == _session_epoch and _dynamic_world.is_current_report(report):
+            orders = _intel_orders.take(report, blocked_groups)
             if orders:
                 batch = {**batch, "commands": [*batch["commands"], *orders]}
             if content_sync is not None and _dynamic_world.targets_current_match(content_sync):
                 batch = {**batch, "dynamic_world_sync": content_sync}
+            if director_sync is not None:
+                batch = {**batch, "director_sync": director_sync}
         return batch
 
-    tactical_intel = _tactical_analyzer.analyze(game_state)
-    tactical_intel["weather_controls_available"] = game_state.get("weather_controls_available", True)
-
-    # Adaptive pacing: detect player behavior and adjust intensity
-    _adaptive_pacing.update(game_state)
-    tactical_intel["adaptive_pacing"] = _adaptive_pacing.get_pacing_context()
-    tactical_intel["campaign_briefing"] = _campaign_state.get_campaign_briefing()
+    if tactical_intel is None:
+        tactical_intel = _capture_match_intel(game_state)
 
     _replay.record("sitrep", game_state, session_id=session_id)
 
@@ -8668,6 +8760,10 @@ async def game_master(request: Request):
 
     if command_results:
         game_state["_command_results_summary"] = command_results[:10]
+
+    if director_owns:
+        _campaign_state.update_from_sitrep(game_state)
+        return with_content(_game_command_batch(operator_batch))
 
     if not llm_enabled:
         _campaign_state.update_from_sitrep(game_state)
@@ -8894,6 +8990,7 @@ async def _clear_session_state():
         _command_deliveries.clear()
         _dynamic_world.disconnect()
         _intel_orders.reset()
+        _director.reset()
     _session_histories.clear()
     _session_access_times.clear()
     _battle_plans.clear()
@@ -8967,6 +9064,7 @@ async def manual_command(request: Request):
         if len(pending_manual_commands) >= MAX_PENDING_MANUAL:
             raise HTTPException(status_code=429, detail="Too many pending manual commands")
         pending_manual_commands.append(commands)
+        _director.observe_manual({cmd.get("unit_id", "") for cmd in commands.get("commands", [])})
         command_log.append({
             "timestamp": time.time(),
             "mission_time": None,
@@ -8993,7 +9091,7 @@ async def get_ready_commands(request: Request):
     if not client_id:
         raise HTTPException(status_code=400, detail="Invalid pickup ID")
     async with _state_lock:
-        if _resetting or not _llm_enabled():
+        if _resetting or not _llm_enabled() or _director.writing:
             return _game_command_batch(empty_response())
         delivery = next((d for d in _command_deliveries.values() if d.client_id == client_id), None)
         batch = _take_ready_batch(delivery, "poll") if delivery else None
@@ -9008,23 +9106,34 @@ def _game_command_batch(batch: dict) -> dict:
 
 async def _take_pending_commands(epoch: int | None = None) -> dict:
     async with _state_lock:
-        if _resetting or (epoch is not None and epoch != _session_epoch):
+        if _resetting or (epoch is not None and epoch != _session_epoch) or not pending_manual_commands:
             return empty_response()
-        return _drain_pending_commands()
+        return _drain_pending_commands(_director.block_manual(_pending_manual_groups()))
 
 
-def _drain_pending_commands() -> dict:
-    """Merge the operator queue while the caller holds _state_lock."""
+def _pending_manual_groups() -> set[str]:
+    return {cmd.get("unit_id", "") for batch in pending_manual_commands for cmd in batch.get("commands", [])}
+
+
+def _drain_pending_commands(blocked_groups: set[str] | frozenset[str] = frozenset()) -> dict:
     merged = empty_response()
-    for b in pending_manual_commands:
-        merged["commands"].extend(b.get("commands", []))
-        if b.get("narrative_broadcast"):
-            merged["narrative_broadcast"] = b["narrative_broadcast"]
-        if b.get("weather_command"):
-            merged["weather_command"] = b["weather_command"]
-        if b.get("time_override", -1) >= 0:
-            merged["time_override"] = b["time_override"]
-    pending_manual_commands.clear()
+    held = []
+    for batch in pending_manual_commands:
+        blocked = []
+        for cmd in batch.get("commands", []):
+            if cmd.get("unit_id") in blocked_groups:
+                blocked.append(cmd)
+            else:
+                merged["commands"].append(cmd)
+        if blocked:
+            held.append({**empty_response(), "commands": blocked})
+        if batch.get("narrative_broadcast"):
+            merged["narrative_broadcast"] = batch["narrative_broadcast"]
+        if batch.get("weather_command"):
+            merged["weather_command"] = batch["weather_command"]
+        if batch.get("time_override", -1) >= 0:
+            merged["time_override"] = batch["time_override"]
+    pending_manual_commands[:] = held
     return merged
 
 

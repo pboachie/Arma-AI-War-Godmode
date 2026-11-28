@@ -155,9 +155,154 @@
     return "Draft";
   }
 
+  const directorModes = Object.freeze({
+    off: {name: "Off", help: "The Director makes no new decisions."},
+    observe: {name: "Observe", help: "Runs the planner and shows suggestions without applying them."},
+    assist: {name: "Assist", help: "Queues a current suggestion only after an operator approves it."},
+    auto: {name: "Auto", help: "Queues eligible decisions within the game budget and pacing rules."},
+  });
+  const directorOutcomes = Object.freeze({
+    available: "Suggested", queued: "Queued · awaiting game", applied: "Applied · game confirmed",
+    rejected: "Rejected", stale: "Stale · not confirmed",
+  });
+  const directorLogOutcomes = Object.freeze({
+    ...directorOutcomes, started: "Started", completed: "Completed", failed: "Failed", expired: "Expired",
+    released: "Released", cancelled: "Cancelled",
+  });
+  const directorSources = Object.freeze({rules: "Rules", model: "Model"});
+  const directorCapabilities = ["guard", "investigate", "escort", "return_to_reserve", "reserve_group", "player_guidance", "recovery"];
+  const privateDirectorKinds = new Set(["guide", "guidance", "player_guidance", "rally", "solo_clue", "squad_contract", "hidden_discovery"]);
+  const directorEnum = (table, value) => typeof value === "string" && Object.hasOwn(table, value);
+  const directorToken = (value, pattern = /^[a-zA-Z0-9_.:-]{1,128}$/) => typeof value === "string" && pattern.test(value) ? value : "";
+  const nonnegativeCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const nonnegativeNumber = value => Number.isFinite(value) && value >= 0 ? value : null;
+  const directorWriteMode = mode => mode === "assist" || mode === "auto";
+  const directorPublicRow = row => row && typeof row === "object" && row.private !== true && row.hidden !== true
+    && row.visibility !== "private" && !privateDirectorKinds.has(row.kind) && !row.guide_kind && !row.player_id && !row.recipient_id;
+
+  function readDirector(data) {
+    if (!directorEnum(directorModes, data?.mode)) return null;
+    const header = data.live;
+    const session_id = directorToken(header?.session_id, /^[a-zA-Z0-9_.-]{1,128}$/);
+    const live = session_id && ["everon", "arland"].includes(header.terrain_id) && header.scenario_id === "conflict"
+      ? {
+        session_id, terrain_id: header.terrain_id, scenario_id: "conflict",
+        capabilities: directorCapabilities.filter(value => array(header.capabilities).includes(value)),
+        budget: Object.fromEntries(["group_limit", "groups_in_use", "assignment_limit", "assignments_in_use", "server_fps"]
+          .map(key => [key, (key === "server_fps" ? nonnegativeNumber : nonnegativeCount)(header.budget?.[key])])),
+      } : null;
+    const rows = (values, fn, key, limit) => {
+      const result = new Map();
+      for (const row of array(values)) {
+        if (!directorPublicRow(row)) continue;
+        const item = fn(row);
+        if (!item) continue;
+        const id = key ? item[key] : result.size;
+        if (!result.has(id)) result.set(id, item);
+        if (result.size >= limit) break;
+      }
+      return [...result.values()];
+    };
+    const outcome = (row, states) => directorEnum(states, row.state) && directorEnum(directorSources, row.source)
+      ? {state: row.state, source: row.source, label: clean(row.label), reason: clean(row.reason, 300),
+        sector_id: directorToken(row.sector_id)} : null;
+    if (!live) return {mode: data.mode, live, sectors: [], proposals: [], groups: [], log: [], objectives: []};
+    return {
+      mode: data.mode,
+      live,
+      sectors: rows(data.sectors, row => {
+        const id = directorToken(row.id);
+        return id ? {id, label: clean(row.label) || id, x: Number.isFinite(row.x) ? row.x : null,
+          z: Number.isFinite(row.z) ? row.z : null, phase: label(row.phase),
+          players: nonnegativeCount(row.players), cooldown_s: nonnegativeCount(row.cooldown_s)} : null;
+      }, "id", 32),
+      objectives: rows(data.objectives, row => {
+        const id = directorToken(row.id, /^[a-f0-9]{32}$/), sector_id = directorToken(row.sector_id);
+        const percent = row.progress_pct;
+        if (!id || !sector_id || !["hold_zone", "recovery"].includes(row.kind) ||
+            !["active", "completed", "failed", "expired", "cancelled"].includes(row.state) ||
+            !Number.isInteger(percent) || percent < 0 || percent > 100) return null;
+        return {id, sector_id, kind: row.kind, state: row.state, percent};
+      }, "id", 12),
+      proposals: rows(data.proposals, row => {
+        const id = directorToken(row.id), item = outcome(row, directorOutcomes);
+        return id && item ? {id, ...item} : null;
+      }, "id", 64),
+      groups: rows(data.groups, row => {
+        const group_id = directorToken(row.group_id, /^[a-zA-Z0-9_.:-]{1,64}$/);
+        return group_id ? {group_id, label: clean(row.label) || group_id,
+          role: label(row.role), state: label(row.state), seconds_remaining: nonnegativeNumber(row.seconds_remaining)} : null;
+      }, "group_id", 256),
+      log: rows(data.log, row => {
+        const item = outcome(row, directorLogOutcomes);
+        return item ? {...item, at: Number.isFinite(row.at) ? row.at : null} : null;
+      }, null, 64).sort((a, b) => (b.at ?? 0) - (a.at ?? 0)),
+    };
+  }
+
+  function directorView(director, {scope, terrain, age, offline, fetchedAge = 0}) {
+    const live = director?.live;
+    const state = !director ? "unavailable"
+      : fetchedAge >= STALE_AFTER ? "director-stale"
+      : offline ? "offline"
+      : freshness(age) !== "live" ? freshness(age)
+      : !live ? "unnegotiated"
+      : live.session_id !== scope?.session_id || live.terrain_id !== scope?.terrain_id ? "session-mismatch"
+      : scope.calibrated !== true ? "uncalibrated"
+      : terrain !== live.terrain_id ? "terrain-mismatch"
+      : "live";
+    return state === "live" ? {...director, state} :
+      {state, mode: state === "director-stale" ? null : director?.mode ?? null, live: null,
+        sectors: [], proposals: [], groups: [], log: [], objectives: []};
+  }
+
+  function directorAction(view, action, fields = {}) {
+    if (action === "set_mode") {
+      return view.mode && directorEnum(directorModes, fields.mode) && view.mode !== fields.mode
+        ? {action, mode: fields.mode} : null;
+    }
+    const live = view.live;
+    if (view.state !== "live" || !live || fields.session_id !== live.session_id) return null;
+    if (action === "approve") {
+      return view.mode === "assist" && view.proposals.some(row => row.id === fields.proposal_id && row.state === "available")
+        ? {action, session_id: live.session_id, proposal_id: fields.proposal_id} : null;
+    }
+    if (!directorWriteMode(view.mode) || !live.capabilities.includes("reserve_group")
+        || !view.groups.some(row => row.group_id === fields.group_id)) return null;
+    if (action === "release") return {action, session_id: live.session_id, group_id: fields.group_id};
+    const ttl = fields.ttl_s;
+    return action === "reserve" && Number.isInteger(ttl) && ttl >= 15 && ttl <= 600
+      ? {action, session_id: live.session_id, group_id: fields.group_id, ttl_s: ttl} : null;
+  }
+
+  function directorMapItems(view, content, extent) {
+    if (!view.live) return {sectors: [], progress: []};
+    const active = new Map(array(view.objectives).filter(row => row.state === "active").map(row => [row.sector_id, row.percent]));
+    const sectors = view.sectors.flatMap(row => {
+      const point = projectMeters(row.x, row.z, extent);
+      const mapLabel = active.has(row.id) ? row.label + " · " + active.get(row.id) + "%" : row.label;
+      return point ? [{...point, label: mapLabel, phase: row.phase}] : [];
+    });
+    // Only real runtime progress on public objectives. No author drafts, queued changes or hidden nodes.
+    const live = content?.live;
+    const sameReport = live?.session_id === view.live.session_id && live.terrain_id === view.live.terrain_id
+      && live.scenario_id === "conflict" && live.calibrated === true;
+    const progress = !sameReport ? [] : array(content?.drafts).flatMap(draft => {
+      if (!directorPublicRow(draft) || draft.terrain_id !== live.terrain_id || draft.delivery?.session_id !== live.session_id
+          || !["hold_zone", "recovery"].includes(draft.node?.kind)
+          || !["active", "completed"].includes(draft.runtime?.state)) return [];
+      const percent = draft.runtime.progress_pct;
+      if (!Number.isInteger(percent) || percent < 0 || percent > 100) return [];
+      const point = projectMeters(draft.node.x, draft.node.z, extent);
+      return point ? [{...point, label: clean(draft.node.title) || "Public objective", percent, state: draft.runtime.state}] : [];
+    });
+    return {sectors, progress};
+  }
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {WORLD, projectMeters, unprojectMeters, projectPosition, buildTracks, filterTracks,
-      clusterTracks, objectivesFrom, activityFrom, freshness, formatTime, contentLabel};
+      clusterTracks, objectivesFrom, activityFrom, freshness, formatTime, contentLabel,
+      readDirector, directorView, directorAction, directorMapItems};
   }
   if (typeof document === "undefined") return;
 
@@ -179,17 +324,20 @@
   const suggestPath = contentPath + "/suggest";
   const intelPath = "/api/dashboard/intel";
   const mapOrderPath = intelPath + "/order";
+  const directorPath = "/api/dashboard/director";
+  const directorActionPath = directorPath + "/action";
   const chatPath = "/api/dashboard/chat";
-  const readPaths = new Set([...Object.values(routes), activityPath, mapsPath, gamesPath, contentPath, secretsPath, intelPath]);
+  const readPaths = new Set([...Object.values(routes), activityPath, mapsPath, gamesPath, contentPath, secretsPath, intelPath, directorPath]);
   const manualPath = "/api/manual-command";
-  const writePaths = new Set([manualPath, "/api/reset", chatPath, draftPath, actionPath, suggestPath, mapOrderPath]);
+  const writePaths = new Set([manualPath, "/api/reset", chatPath, draftPath, actionPath, suggestPath, mapOrderPath, directorActionPath]);
   const base = new URL("../", location.href);
   const requestedGame = new URL(location.href).searchParams.get("game");
   const scopeByPath = new Map(Object.entries(routes).map(([view, path]) => [path, "/data/" + view]));
   scopeByPath.set(activityPath, "/data/commands");
   for (const [path, view] of [[contentPath, "content"], [secretsPath, "secrets"], [intelPath, "intel"],
                               [draftPath, "drafts"], [actionPath, "action"], [suggestPath, "suggest"],
-                              [mapOrderPath, "order"]]) scopeByPath.set(path, "/field/" + view);
+                              [mapOrderPath, "order"], [directorPath, "director"],
+                              [directorActionPath, "director-action"]]) scopeByPath.set(path, "/field/" + view);
   scopeByPath.set(manualPath, "/manual-command");
   scopeByPath.set(chatPath, "/chat");
   scopeByPath.set("/api/reset", "/reset");
@@ -216,6 +364,8 @@
   let profile, content, authorId = "", authorRevision = 0, sideView = "situation", suppressMapClick = false;
   let authorDirty = false, authorSerial = 0;
   let intel, intelSerial = 0, trackFilter = "all", feedFilter = "all", clusterSubset, placingOrder = false;
+  let director, directorSerial = 0, directorReceipt, directorExpiry, directorModeChoice = "", directorGroupScope = "";
+  let directorLoading = false, directorError = false;
   const drawnClusters = new Map();
   const bounds = () => profile?.bounds || DEFAULT_BOUNDS;
   const mapWidth = () => bounds().max_x - bounds().min_x;
@@ -256,12 +406,15 @@
       throw new Error("Admin key rejected");
     }
     if (!response.ok) {
+      if (path === directorActionPath && response.status === 409)
+        throw new Error("The Director state changed. Check the refreshed match, proposal or group before retrying.");
       if (path === chatPath || path === mapOrderPath || path === contentPath || path.startsWith(contentPath + "/")) {
         const problem = await response.json().catch(() => null);
         if (clean(problem?.detail)) throw new Error(clean(problem.detail));
       }
       throw new Error("Request returned HTTP " + response.status + ".");
     }
+    if (path === directorActionPath) return; // HTTP acceptance is not a game receipt.
     return image ? response.blob() : response.json();
   }
 
@@ -290,7 +443,7 @@
     byId("place-layer").replaceChildren();
     byId("author-layer").replaceChildren();
     byId("marker-layer").replaceChildren();
-    for (const id of ["density-layer", "trail-layer", "order-layer"]) byId(id).replaceChildren();
+    for (const id of ["density-layer", "trail-layer", "order-layer", "director-layer"]) byId(id).replaceChildren();
     setMapPosition(null);
   }
 
@@ -305,12 +458,23 @@
     terrainSerial++;
     contentSerial++;
     intelSerial++;
+    directorSerial++;
+    clearTimeout(directorExpiry);
     snapshot = undefined;
     gameUnavailable = false;
     tracks = [];
     transcript = [];
     content = undefined;
     intel = undefined;
+    director = undefined;
+    directorLoading = false;
+    directorError = false;
+    directorReceipt = undefined;
+    directorModeChoice = "";
+    directorGroupScope = "";
+    byId("show-director").checked = false;
+    byId("director-group-form").reset();
+    showStatus("", false, "director-status");
     clusterSubset = undefined;
     trackFilter = "all";
     feedFilter = "all";
@@ -329,8 +493,6 @@
     clearImage();
     byId("console").hidden = true;
     byId("unlock-panel").hidden = false;
-    byId("field-target").textContent = "";
-    byId("fleet-back").setAttribute("href", "../dashboard");
     for (const id of ["quick-panel", "diagnostics"]) byId(id).open = false;
     for (const id of ["admin-key", "batch", "broadcast", "game-clock", "chat-input"]) byId(id).value = "";
     for (const id of ["unlock", "queue", "reset", "send-broadcast", "send-clock", "refresh"]) byId(id).disabled = false;
@@ -349,6 +511,8 @@
     fit();
     renderState();
     showStatus(message, error);
+    byId("field-target").textContent = "";
+    byId("fleet-back").setAttribute("href", "../dashboard");
   }
 
   function setMapOverlay(message) {
@@ -605,6 +769,7 @@
       drawMarkers();
       drawAuthored();
       drawMapOrder();
+      drawDirectorMap();
     });
   }
 
@@ -714,6 +879,7 @@
     renderIntelFeed();
     renderFreshness();
     renderTrackPicker();
+    if (wantsDirector() || !session) renderDirector();
     scheduleDraw();
   }
 
@@ -831,6 +997,223 @@
     renderIntelFeed();
   }
 
+  const wantsDirector = () => sideView === "director" || byId("show-director").checked;
+  const currentDirector = () => directorView(director, {
+    scope: snapshot?.map_scope, terrain: profile?.id, age: reportAge(), offline: gameUnavailable,
+    fetchedAge: Number.isFinite(directorReceipt) ? (performance.now() - directorReceipt) / 1000 : 0,
+  });
+  const directorGroupFields = live => ({
+    session_id: live?.session_id, group_id: byId("director-group").value, ttl_s: byId("director-ttl").valueAsNumber,
+  });
+
+  function renderDirectorControls(current) {
+    const mode = byId("director-mode");
+    const choice = directorModeChoice || current.mode || "off";
+    const busy = Boolean(session?.directorBusy);
+    mode.value = choice;
+    mode.disabled = !current.mode || busy;
+    byId("director-current-mode").textContent = current.mode ? "Current · " + directorModes[current.mode].name : "Mode unavailable";
+    byId("director-mode-help").textContent = directorModes[choice].help;
+    byId("director-set-mode").disabled = busy || !directorAction(current, "set_mode", {mode: choice});
+    byId("director-pause").disabled = busy || !directorAction(current, "set_mode", {mode: "off"});
+
+    const group = byId("director-group");
+    const scope = current.live ? current.live.terrain_id + ":" + current.live.session_id : "";
+    const previous = scope === directorGroupScope ? group.value : "";
+    directorGroupScope = scope;
+    const groupSupported = current.live?.capabilities.includes("reserve_group");
+    const placeholder = !current.groups.length ? "No groups reported" : "Select a group";
+    if (group.options.length !== current.groups.length + 1 || group.options[0]?.text !== placeholder
+        || current.groups.some((row, index) => group.options[index + 1]?.value !== row.group_id
+          || group.options[index + 1]?.text !== row.label)) {
+      group.replaceChildren(new Option(placeholder, ""), ...current.groups.map(row => new Option(row.label, row.group_id)));
+    }
+    group.value = current.groups.some(row => row.group_id === previous) ? previous : "";
+    group.disabled = !current.groups.length || busy;
+    const selected = current.groups.find(row => row.group_id === group.value);
+    const groupDetails = selected ? [selected.role || "No reported role", selected.state,
+      selected.role && selected.seconds_remaining !== null ? Math.ceil(selected.seconds_remaining) + "s remaining" : ""].filter(Boolean).join(" · ") : "";
+    const groupNote = !groupSupported ? "This game does not report manual reserve support."
+      : !directorWriteMode(current.mode) ? "Director reserve and release require Assist or Auto." : "";
+    byId("director-group-detail").textContent = [groupDetails, groupNote].filter(Boolean).join(" · ");
+    const fields = directorGroupFields(current.live);
+    byId("director-ttl").disabled = !selected || Boolean(groupNote) || busy;
+    byId("director-reserve").disabled = busy || !directorAction(current, "reserve", fields);
+    byId("director-release").disabled = busy || !directorAction(current, "release", fields);
+  }
+
+  function renderDirector() {
+    const current = currentDirector();
+    const context = byId("director-context"), age = reportAge();
+    const last = Number.isFinite(age) ? " · SITREP " + Math.floor(age) + "s ago" : "";
+    const notes = {
+      unavailable: directorLoading ? "Loading Director settings…" : directorError ? "Director data unavailable." : "Waiting for Director settings.",
+      "director-stale": "Director data is stale. Refresh to check the current match.",
+      offline: "Game telemetry is unavailable.",
+      waiting: "Waiting for a game report.",
+      stale: "Game telemetry is stale" + last + ".",
+      unnegotiated: "No live match has negotiated the Director.",
+      "session-mismatch": "The Director and latest game report do not match.",
+      uncalibrated: "Live reports are hidden because the game terrain bounds do not match.",
+      "terrain-mismatch": "Select " + (maps.get(director?.live?.terrain_id)?.name || director?.live?.terrain_id || "the live terrain") + " to see the live report.",
+      live: current.live ? (maps.get(current.live.terrain_id)?.name || current.live.terrain_id) + " · Conflict" + last : "",
+    };
+    context.textContent = notes[current.state];
+    byId("director-live").hidden = !current.live;
+    renderDirectorControls(current);
+    const formatUse = (used, max) => used === null || max === null ? "Not reported"
+      : used + " / " + max;
+    const budget = current.live?.budget;
+    byId("director-budget-groups").textContent = budget ? formatUse(budget.groups_in_use, budget.group_limit) : "—";
+    byId("director-budget-assignments").textContent = budget ? formatUse(budget.assignments_in_use, budget.assignment_limit) : "—";
+    byId("director-budget-fps").textContent = budget ? budget.server_fps ?? "Not reported" : "—";
+    const sectorNames = new Map(current.sectors.map(row => [row.id, row.label]));
+    byId("director-sectors").replaceChildren(...current.sectors.map(row => {
+      const card = node("li", "", "director-card");
+      card.append(node("strong", row.label), node("p", [
+        row.phase || "Phase not reported",
+        row.players === null ? "Player count not reported" : row.players + (row.players === 1 ? " player" : " players"),
+        row.cooldown_s === null ? "Cooldown not reported" : row.cooldown_s ? row.cooldown_s + "s cooldown" : "No cooldown",
+      ].join(" · "), "meta tabular"));
+      return card;
+    }));
+    byId("director-sectors-empty").hidden = Boolean(current.sectors.length);
+    const {progress} = directorMapItems(current, content, bounds());
+    progress.push(...current.objectives.filter(row => sectorNames.has(row.sector_id)).map(row => ({
+      ...row, label: (row.kind === "hold_zone" ? "Director hold" : "Director recovery") + " · " + sectorNames.get(row.sector_id),
+    })));
+    byId("director-progress-heading").hidden = byId("director-progress").hidden = !progress.length;
+    byId("director-progress").replaceChildren(...progress.map(row => {
+      const card = node("li", "", "director-card");
+      const bar = node("progress");
+      bar.max = 100;
+      bar.value = row.percent;
+      bar.setAttribute("aria-label", row.label + " progress");
+      card.append(node("strong", row.label), node("p", row.state[0].toUpperCase() + row.state.slice(1) + " · " + row.percent + "%", "meta tabular"), bar);
+      return card;
+    }));
+
+    const decisionCard = row => {
+      const card = node("li", "", "director-card");
+      const outcome = node("p", [directorLogOutcomes[row.state], directorSources[row.source],
+        sectorNames.get(row.sector_id)].filter(Boolean).join(" · "), "meta director-outcome");
+      outcome.dataset.state = row.state;
+      card.append(outcome, node("strong", row.label || "Director decision"));
+      if (row.reason) card.append(node("p", row.reason, "meta"));
+      return card;
+    };
+    const proposals = byId("director-proposals");
+    const approvalFocus = document.activeElement?.dataset.approveProposal;
+    proposals.replaceChildren(...current.proposals.map(proposal => {
+      const card = decisionCard(proposal);
+      if (current.mode === "assist" && proposal.state === "available") {
+        const approve = node("button", "Approve");
+        approve.type = "button";
+        approve.disabled = Boolean(session?.directorBusy);
+        approve.dataset.approveProposal = proposal.id;
+        approve.setAttribute("aria-label", "Approve " + (proposal.label || "Director suggestion"));
+        const fields = {session_id: current.live.session_id, proposal_id: proposal.id};
+        approve.addEventListener("click", () => performDirectorAction("approve", fields));
+        card.append(approve);
+      }
+      return card;
+    }));
+    if (approvalFocus && sideView === "director") {
+      const next = [...proposals.querySelectorAll("button:enabled")].find(button => button.dataset.approveProposal === approvalFocus);
+      (next || byId(current.live ? "director-proposals-heading" : "tab-director")).focus({preventScroll: true});
+    }
+    byId("director-proposals-empty").hidden = Boolean(current.proposals.length);
+    byId("director-log").replaceChildren(...current.log.map(row => {
+      const card = decisionCard(row);
+      const stamp = new Date((row.at ?? NaN) * 1000);
+      if (Number.isFinite(stamp.getTime())) {
+        const when = node("time", stamp.toLocaleString(), "meta tabular");
+        when.dateTime = stamp.toISOString();
+        card.prepend(when);
+      }
+      return card;
+    }));
+    byId("director-log-empty").hidden = Boolean(current.log.length);
+    clearTimeout(directorExpiry);
+    if (wantsDirector() && director) {
+      const remaining = [age, (performance.now() - directorReceipt) / 1000]
+        .filter(value => Number.isFinite(value) && value < STALE_AFTER)
+        .map(value => (STALE_AFTER - value) * 1000);
+      if (remaining.length) directorExpiry = setTimeout(renderDirector, Math.ceil(Math.min(...remaining)) + 1);
+    }
+    scheduleDraw();
+  }
+
+  function drawDirectorMap() {
+    const layer = byId("director-layer");
+    layer.replaceChildren();
+    if (!byId("show-director").checked || !profile) return;
+    const {sectors, progress} = directorMapItems(currentDirector(), content, bounds());
+    const mpp = view.metersPerPixel;
+    for (const [rows, kind] of [[sectors, "sector"], [progress, "progress"]]) {
+      for (const row of rows) {
+        const group = svgNode("g", {transform: "translate(" + row.x + " " + row.y + ")", "data-director-marker": kind});
+        const title = svgNode("title");
+        const caption = kind === "sector" ? row.phase : row.percent + "%";
+        title.textContent = [row.label, caption].filter(Boolean).join(" · ");
+        group.append(title, svgNode("circle", {r: (kind === "sector" ? 11 : 7) * mpp, class: "director-map-ring " + kind}));
+        if (kind === "progress" || byId("show-labels").checked) {
+          const text = svgNode("text", {y: (kind === "sector" ? 23 : -12) * mpp,
+            class: "director-map-label", "font-size": 11 * mpp});
+          text.textContent = kind === "progress" ? caption : [row.label.slice(0, 24), row.phase.slice(0, 16)].filter(Boolean).join(" · ");
+          group.append(text);
+        }
+        layer.append(group);
+      }
+    }
+  }
+
+  async function refreshDirector(force = false) {
+    const active = session;
+    if (!active?.unlocked || (!force && directorLoading)) return;
+    const attempt = ++directorSerial;
+    directorLoading = true;
+    if (!director) renderDirector();
+    let next;
+    try {
+      next = readDirector(await request(active, directorPath));
+    } catch {
+      next = null;
+    }
+    if (active !== session || attempt !== directorSerial) return;
+    if (next?.mode !== director?.mode) directorModeChoice = "";
+    directorLoading = false;
+    directorError = !next;
+    director = next;
+    directorReceipt = next ? performance.now() : undefined;
+    renderDirector();
+  }
+
+  async function performDirectorAction(action, fields) {
+    const active = session;
+    if (sideView !== "director" || !active?.unlocked || active.directorBusy) return;
+    const payload = directorAction(currentDirector(), action, fields);
+    if (!payload) return;
+    active.directorBusy = true;
+    renderDirector();
+    showStatus("Sending Director request…", false, "director-status");
+    try {
+      await request(active, directorActionPath, "POST", JSON.stringify(payload));
+      if (active !== session) return;
+      if (action === "set_mode") directorModeChoice = "";
+      showStatus(action === "set_mode" ? "Mode request accepted by middleware."
+        : "Request accepted. Check the outcomes for a game receipt.", false, "director-status");
+    } catch (error) {
+      if (active === session) showStatus(error.message, true, "director-status");
+    } finally {
+      if (active === session) {
+        await refreshDirector(true);
+        active.directorBusy = false;
+        if (active === session) renderDirector();
+      }
+    }
+  }
+
   function renderActivity(data, unavailable = false) {
     const entries = activityFrom(data);
     const items = entries.map(entry => {
@@ -853,7 +1236,8 @@
     sideView = name;
     for (const button of sideButtons) {
       const selected = button.dataset.sideView === name;
-      button.setAttribute("aria-pressed", String(selected));
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
       byId("view-" + button.dataset.sideView).hidden = !selected;
     }
     if (previous === "author" && name !== "author") hideSecretDrafts();
@@ -861,6 +1245,10 @@
     renderAuthor();
     renderMapOrderControls();
     if (name === "author" && session?.unlocked) void refreshContent();
+    if (name === "director" && previous !== name && session?.unlocked) {
+      renderDirector();
+      void refreshDirector();
+    }
   }
 
   const authorFields = {
@@ -1156,6 +1544,7 @@
       void refreshDebug();
       void refreshContent();
       void refreshIntel();
+      if (wantsDirector()) void refreshDirector();
       if (health.status !== "fulfilled") showStatus("Unable to refresh middleware health.", true);
       else showStatus("Last poll " + new Date().toLocaleTimeString());
     } finally {
@@ -1234,9 +1623,40 @@
     return queue({commands: [], time_override: Number(match[1]) + Number(match[2]) / 60},
       byId("send-clock"), "quick-status", "Time change queued for the game.");
   });
-  for (const button of sideButtons) {
+  for (const [i, button] of sideButtons.entries()) {
     button.addEventListener("click", () => showSideView(button.dataset.sideView));
+    button.addEventListener("keydown", event => {
+      const count = sideButtons.length;
+      const next = event.key === "ArrowLeft" ? (i - 1 + count) % count
+        : event.key === "ArrowRight" ? (i + 1) % count
+        : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : -1;
+      if (next < 0) return;
+      event.preventDefault();
+      const tab = sideButtons[next];
+      showSideView(tab.dataset.sideView);
+      tab.focus({preventScroll: true});
+    });
   }
+  byId("show-director").addEventListener("change", event => {
+    renderDirector();
+    if (event.target.checked) void refreshDirector();
+  });
+  byId("director-mode").addEventListener("change", event => {
+    directorModeChoice = Object.hasOwn(directorModes, event.target.value) ? event.target.value : "";
+    renderDirectorControls(currentDirector());
+  });
+  byId("director-mode-form").addEventListener("submit", event => {
+    event.preventDefault();
+    void performDirectorAction("set_mode", {mode: byId("director-mode").value});
+  });
+  byId("director-pause").addEventListener("click", () => performDirectorAction("set_mode", {mode: "off"}));
+  byId("director-group").addEventListener("change", () => renderDirectorControls(currentDirector()));
+  byId("director-ttl").addEventListener("input", () => renderDirectorControls(currentDirector()));
+  byId("director-group-form").addEventListener("submit", event => {
+    event.preventDefault();
+    void performDirectorAction("reserve", directorGroupFields(currentDirector().live));
+  });
+  byId("director-release").addEventListener("click", () => performDirectorAction("release", directorGroupFields(currentDirector().live)));
   const rerenderTracks = () => { renderTrackPicker(); scheduleDraw(); };
   byId("track-search").addEventListener("input", () => {
     clusterSubset = undefined;

@@ -31,6 +31,8 @@ VPS_FILES = (
     "middleware/arland-map.NOTICE.md",
     "middleware/arland-map.png",
     "middleware/dynamic_world.py",
+    "middleware/director_choice.py",
+    "middleware/match_director.py",
     "middleware/field-intelligence.html",
     "middleware/field-intelligence.js",
     "middleware/intel_orders.py",
@@ -51,6 +53,8 @@ VPS_FILES = (
     "middleware/tactical_objectives.py",
     "scripts/install-vps.sh",
     "scripts/stop.sh",
+    "scripts/evaluate_match_director.py",
+    "scripts/observe_match_director.py",
 )
 
 

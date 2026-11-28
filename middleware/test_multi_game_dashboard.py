@@ -384,6 +384,20 @@ def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch
             assert hub_client.get("/api/dashboard/games/everon/field/content",
                                   headers=HUB_ADMIN_HEADER).json()["drafts"] == []
 
+            # Director mode is an admin-only action on the selected game.
+            director_write = {"action": "set_mode", "mode": "observe"}
+            assert hub_client.post(field_path + "director-action", headers=HUB_GAME_HEADER,
+                                   json=director_write).status_code == 401
+            assert hub_client.post(field_path + "director-action", headers=HUB_ADMIN_HEADER,
+                                   json=director_write).json()["mode"] == "observe"
+            peer_director = hub_client.get(field_path + "director", headers=HUB_ADMIN_HEADER)
+            assert peer_director.status_code == 200 and peer_director.json()["mode"] == "observe"
+            assert hub_client.get("/api/dashboard/games/everon/field/director",
+                                  headers=HUB_ADMIN_HEADER).json()["mode"] == "off"
+            assert hub_client.get(field_path + "director-replay", headers=HUB_ADMIN_HEADER).json() == {
+                "schema_version": 1, "frames": [],
+            }
+
             # Writes to Arland ONLY affect Arland, never Everon!
             write_ar = hub_client.post(
                 "/api/dashboard/games/arland/manual-command",
@@ -460,6 +474,8 @@ def test_packaging_and_docker_include_paths_match_dashboard_assets():
         "server.py",
         "auth.py",
         "game_registry.py",
+        "match_director.py",
+        "director_choice.py",
         "dashboard.html",
         "dashboard.js",
         "everon-map.jpg",

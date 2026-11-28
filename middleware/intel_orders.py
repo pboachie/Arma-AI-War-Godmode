@@ -95,7 +95,20 @@ class IntelOrders:
         self._orders[row["id"]] = row
         return self._public(row)
 
-    def take(self, report: DynamicWorldReport) -> list[dict]:
+    def queued_groups(self, report: DynamicWorldReport) -> set[str]:
+        if report is not self._recent():
+            return set()
+        self._expire(self._scope(report))
+        return {row["group_id"] for row in self._orders.values() if row["state"] == "queued"}
+
+    def recent_manual_groups(self, report: DynamicWorldReport) -> set[str]:
+        if report is not self._recent():
+            return set()
+        now, scope = self._clock(), self._scope(report)
+        return {row["group_id"] for row in self._orders.values() if row["scope"] == scope
+                and row["state"] == "dispatched" and now - row["created"] < LIVE_SECONDS}
+
+    def take(self, report: DynamicWorldReport, blocked_groups: set[str] = frozenset()) -> list[dict]:
         if report is not self._recent():
             return []
         scope = self._scope(report)
@@ -106,6 +119,8 @@ class IntelOrders:
                 continue
             if row["group_id"] not in self._groups:
                 row["state"] = "unavailable"
+                continue
+            if row["group_id"] in blocked_groups:
                 continue
             row["state"] = "dispatched"
             commands.append({"command_type": row["order"], "unit_id": row["group_id"],

@@ -35,7 +35,7 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r middleware/requirements.txt -r tests/requirements.txt
           python -m pip check
           python -m unittest discover -s tests
-          python -m pytest -q middleware/test_runtime_security.py middleware/test_side_operations.py
+          python -m pytest -q middleware/test_runtime_security.py middleware/test_side_operations.py middleware/test_multi_game_dashboard.py
           node --test tests/test_tactical_dashboard.cjs
           for script in scripts/bootstrap-release.sh scripts/bootstrap-vps.sh scripts/install-vps.sh middleware/start.sh scripts/stop.sh; do
             bash -n "$script"
@@ -72,7 +72,7 @@ jobs:
       - name: Install from the release bundle and confirm the private defaults
         working-directory: ${{ runner.temp }}/release-smoke
         run: |
-          chmod 0600 middleware/server.py middleware/dashboard.html middleware/dashboard.js middleware/everon-map.jpg
+          chmod 0600 middleware/server.py middleware/game_registry.py middleware/dashboard.html middleware/dashboard.js middleware/everon-map.jpg
           bash scripts/install-vps.sh
           test "$(docker compose --env-file middleware/.env port middleware 8000)" = '127.0.0.1:8080'
           test "$(curl -fsS http://127.0.0.1:8080/health)" = '{"status":"ok"}'

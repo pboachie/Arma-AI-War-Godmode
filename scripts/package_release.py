@@ -32,6 +32,8 @@ VPS_FILES = (
     "middleware/dashboard.js",
     "middleware/everon-map.jpg",
     "middleware/everon-map.NOTICE.md",
+    "middleware/game_registry.py",
+    "middleware/games.example.json",
     "middleware/rcon_client.py",
     "middleware/requirements.txt",
     "middleware/scaling_engine.py",

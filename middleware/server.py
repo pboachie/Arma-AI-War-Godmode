@@ -69,6 +69,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from auth import APIKeyMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
+from game_registry import (
+    DIAGNOSTIC_VIEWS,
+    GAME_ID_PATTERN,
+    RegistryManager,
+    fetch_game_snapshot,
+    probe_game_summary,
+    raise_for_upstream_error,
+)
 
 # ─── LangChain imports ───
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
@@ -146,9 +154,11 @@ import random
 
 # ─── Server Integration (optional) ───
 try:
+    import server_integration as _server_integration_mod
     from server_integration import router as server_router, init_services, shutdown_services
     _HAS_SERVER_INTEGRATION = True
 except ImportError:
+    _server_integration_mod = None
     _HAS_SERVER_INTEGRATION = False
 
 # ─── RCON Client (optional) ───
@@ -7645,6 +7655,175 @@ async def dashboard_chat(request: Request):
         if not isinstance(reply, str) or not reply.strip():
             raise HTTPException(status_code=502, detail="The Game Master returned no usable answer")
         return {"reply": reply.strip()[:3000], "report_age_seconds": context["report_age_seconds"]}
+
+
+_game_registry = RegistryManager()
+
+
+async def _local_dashboard_get(path: str) -> tuple[int, object]:
+    """Dispatch fixed read-only dashboard routes to this local middleware instance."""
+    try:
+        if path == "/api/health":
+            return 200, await health()
+        if path == "/api/game-state":
+            return 200, await get_game_state()
+        if path == "/api/command-log?limit=20":
+            return 200, await get_command_log(limit=20)
+        if path == "/api/command-log?limit=50":
+            return 200, await get_command_log(limit=50)
+        if path == "/api/tactical-intel":
+            return 200, await get_tactical_intel()
+        if path == "/api/battle-plan":
+            return 200, await get_battle_plan_endpoint()
+        if path == "/api/campaign":
+            return 200, await get_campaign()
+        if path == "/stats":
+            return 200, await get_stats()
+        if path == "/api/metrics":
+            return 200, await get_metrics()
+        if path == "/api/behavior-config":
+            return 200, await get_behavior_config()
+        if path == "/api/rcon/status":
+            return 200, await rcon_status()
+        if path == "/api/agents":
+            return 200, await get_agents()
+        if path == "/api/replays":
+            return 200, await list_replays()
+        if path == "/api/battle-summaries":
+            return 200, await list_battle_summaries()
+        if _HAS_SERVER_INTEGRATION and _server_integration_mod is not None:
+            if path == "/api/server/status":
+                return 200, await _server_integration_mod.server_status()
+            if path == "/api/server/metrics":
+                return 200, await _server_integration_mod.server_metrics()
+            if path == "/api/server/log?lines=100":
+                return 200, await _server_integration_mod.server_log(lines=100)
+        return 404, {"detail": "Unknown view"}
+    except HTTPException as exc:
+        return exc.status_code, {"detail": exc.detail}
+
+
+def _resolve_registered_game(game_id: str):
+    if not GAME_ID_PATTERN.fullmatch(game_id):
+        raise HTTPException(status_code=404, detail="Unknown game")
+    entry = _game_registry.get_registry().get(game_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Unknown game")
+    return entry
+
+
+@app.get("/api/dashboard/games", include_in_schema=False)
+async def dashboard_games():
+    """Return configured game metadata without URLs or credentials."""
+    return _game_registry.get_registry().to_public_dict()
+
+
+@app.get("/api/dashboard/fleet", include_in_schema=False)
+async def dashboard_fleet():
+    """Aggregate live status across all configured game middleware instances."""
+    registry = _game_registry.get_registry()
+    summaries = await asyncio.gather(
+        *(probe_game_summary(entry, _game_registry, _local_dashboard_get) for entry in registry.games)
+    )
+    return {
+        "default_game_id": registry.default_game_id,
+        "timestamp": time.time(),
+        "registry_error": registry.registry_error,
+        "games": list(summaries),
+    }
+
+
+@app.get("/api/dashboard/games/{game_id}/snapshot", include_in_schema=False)
+async def dashboard_game_snapshot(game_id: str):
+    """Fetch an aggregated operational snapshot for one configured game."""
+    entry = _resolve_registered_game(game_id)
+    return await fetch_game_snapshot(entry, _game_registry, _local_dashboard_get)
+
+
+@app.get("/api/dashboard/games/{game_id}/data/{view}", include_in_schema=False)
+async def dashboard_game_diagnostic_view(game_id: str, view: str):
+    """Fetch a single allowlisted read-only diagnostic view for one configured game."""
+    entry = _resolve_registered_game(game_id)
+    upstream_path = DIAGNOSTIC_VIEWS.get(view)
+    if upstream_path is None:
+        raise HTTPException(status_code=404, detail="Unknown diagnostic view")
+    if not entry.configured:
+        raise HTTPException(status_code=503, detail=entry.config_error or "Game is misconfigured")
+    if entry.kind == "local":
+        status, data = await _local_dashboard_get(upstream_path)
+        if status != 200:
+            detail = data.get("detail") if isinstance(data, dict) else f"View returned HTTP {status}"
+            raise HTTPException(status_code=status, detail=detail)
+        return data
+    status, data, err = await _game_registry.remote_request(entry, "GET", upstream_path, timeout=8.0)
+    if status != 200 or data is None:
+        raise_for_upstream_error(status, data, err, action="Diagnostic view")
+    return data
+
+
+async def _read_bounded_json_body(request: Request, limit_bytes: int, label: str) -> bytes:
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit_bytes:
+            raise HTTPException(status_code=413, detail=f"{label} exceeds size limit")
+        raw.extend(chunk)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="Invalid JSON") from None
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object")
+    return bytes(raw)
+
+
+@app.post("/api/dashboard/games/{game_id}/manual-command", include_in_schema=False)
+async def dashboard_game_manual_command(game_id: str, request: Request):
+    """Queue a manual command batch strictly on the chosen configured game."""
+    entry = _resolve_registered_game(game_id)
+    if not entry.configured:
+        raise HTTPException(status_code=503, detail=entry.config_error or "Game is misconfigured")
+    if entry.kind == "local":
+        return await manual_command(request)
+    raw = await _read_bounded_json_body(request, 128 * 1024, "Command batch")
+    status, data, err = await _game_registry.remote_request(
+        entry, "POST", "/api/manual-command", body=raw, timeout=10.0,
+    )
+    if status != 200 or not isinstance(data, dict):
+        raise_for_upstream_error(status, data, err, action="Manual command")
+    return data
+
+
+@app.post("/api/dashboard/games/{game_id}/chat", include_in_schema=False)
+async def dashboard_game_chat(game_id: str, request: Request):
+    """Send an advisory operator chat question strictly to the chosen configured game."""
+    entry = _resolve_registered_game(game_id)
+    if not entry.configured:
+        raise HTTPException(status_code=503, detail=entry.config_error or "Game is misconfigured")
+    if entry.kind == "local":
+        return await dashboard_chat(request)
+    raw = await _read_bounded_json_body(request, 48 * 1024, "Chat request")
+    status, data, err = await _game_registry.remote_request(
+        entry, "POST", "/api/dashboard/chat", body=raw, timeout=60.0,
+    )
+    if status != 200 or not isinstance(data, dict):
+        raise_for_upstream_error(status, data, err, action="Game Master chat")
+    return data
+
+
+@app.post("/api/dashboard/games/{game_id}/reset", include_in_schema=False)
+async def dashboard_game_reset(game_id: str):
+    """Reset session data strictly on the chosen configured game."""
+    entry = _resolve_registered_game(game_id)
+    if not entry.configured:
+        raise HTTPException(status_code=503, detail=entry.config_error or "Game is misconfigured")
+    if entry.kind == "local":
+        return await reset()
+    status, data, err = await _game_registry.remote_request(
+        entry, "POST", "/api/reset", timeout=15.0,
+    )
+    if status != 200 or not isinstance(data, dict):
+        raise_for_upstream_error(status, data, err, action="Session reset")
+    return data
 
 
 # Background task: runs the LLM pipeline and caches results for the next SITREP.

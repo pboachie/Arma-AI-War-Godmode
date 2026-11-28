@@ -7,6 +7,7 @@
 !side_operations.py
 !tactical_objectives.py
 !auth.py
+!game_registry.py
 !dashboard.html
 !dashboard.js
 !everon-map.jpg

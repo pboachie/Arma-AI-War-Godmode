@@ -20,39 +20,82 @@ Use `/api/health` with the admin key or check the dashboard via its [SSH tunnel]
 
 ## Tactical dashboard
 
-Unlock with the admin API key over the existing SSH tunnel. Choose **Everon ·
-satellite** only for a scenario using the Eden/Everon terrain, including AI War
-– Everon. Core SITREPs do not identify the terrain. Set
-`GODMODE_DASHBOARD_MAP=everon` in the deployed `middleware/.env` to preselect it
-for that server on the next middleware recreation. Leave it unset for other
-maps or if you change terrains frequently.
+Unlock with the hub middleware's admin API key (`GODMODE_API_KEY`) over the
+existing SSH tunnel. Single-game deployments work with no extra configuration
+and present the local server as the default game.
 
-Use **Focus players**, the layer toggles, or select a track for its faction,
-order, health, and location when the game reports those details. The map is a
-north-up 12.8 km satellite capture with a 1 km grid. It uses the live report's
-X and Z coordinates and deliberately skips unlocated tracks. Counts show the
-players or AI tracks the addon reports, not every NPC or vehicle in the world.
-Objectives and Side Operations appear beside the map as reported by the game.
-The current bridge does not supply positions for every objective.
+### Multi-server fleet mode
 
-Switch to **AI operations** to see planner phase, turn, planned actions and
-recent Game Master decisions. **Chat** asks the configured model for an
-advisory explanation based on a bounded current briefing. It uses the same
-provider limits as game decisions and does not insert orders into the match.
-Questions and replies stay in the tab rather than becoming a game transcript.
+Keep **one isolated middleware process per Arma Reforger server**, each with its
+own `GODMODE_API_KEY`, `GODMODE_GAME_API_KEY`, LLM configuration, and
+`GODMODE_STATE_DIR` volume. Do not point two Arma servers at the same middleware
+process.
 
-The page checks for new reports every 10 seconds. Positions change on SITREPs,
-not every game frame. After 75 seconds without a recent report, the dashboard
-labels positions stale. A failed read marks them unavailable, and the last
-known markers are dimmed. A queued command or a Game Master decision is not
-proof that the game executed it.
+To monitor and operate multiple servers (for example, Everon alongside a second
+Reforger map such as Arland on the same PVE host) from one dashboard URL:
 
-Use **Admin commands** for a broadcast or time change. Raw API views, existing
-JSON batch commands, and session reset remain in **Diagnostics & advanced
-commands**. The browser never calls an external tile provider and uses the
-admin key for the map image as well as telemetry. See the bundled [Everon map
-notice](../middleware/everon-map.NOTICE.md) for the imagery and location data
-license and calibration.
+1. Run each Arma server's middleware on its own private loopback or private LAN /
+   Docker network address (e.g., `127.0.0.1:8080` for Everon and
+   `127.0.0.1:8081` or a private internal host for the second server).
+2. Create a private mode-`0600` registry JSON file based on
+   [`middleware/games.example.json`](../middleware/games.example.json) and pass
+   its path via `GODMODE_GAMES_FILE` (recommended; mount read-only into the hub
+   container) or inline via `GODMODE_GAMES_JSON`.
+3. Provide each remote server's admin key strictly server-side using
+   `admin_api_key_file`, `admin_api_key_env`, or `admin_api_key` inside the
+   private registry file. Remote `base_url` values must target trusted private
+   addresses only (loopback, RFC1918, RFC6598/Tailscale, IPv6 ULA, or
+   Docker-internal/private hostnames). Public hosts, link-local metadata ranges
+   (`169.254.0.0/16`), credentials in URLs, paths, and HTTP redirects are
+   rejected.
+4. Keep the browser talking only to the hub over same-origin `/api/dashboard/*`
+   routes with the hub's `X-API-Key`. The hub never exposes per-game credentials
+   or raw internal URLs to HTML or discovery responses, and only forwards to a
+   fixed allowlist of known read/write endpoints.
+
+If any configured peer is malformed, unreachable, or rejects its configured key,
+it is isolated and shown as `misconfigured` or `offline` in the **Fleet** view
+without blocking healthy servers.
+
+### Terrain, tracks, AI ops, and controls
+
+The tactical map follows the selected server's configured terrain:
+
+- **Everon (`everon`)** renders the calibrated 12.8 km satellite JPEG with a
+  1 km grid, Bewilderbeest landmark labels, and RCC / Bewilderbeest / APL-SA
+  attribution. Set `GODMODE_DASHBOARD_MAP=everon` (or `terrain: "everon"` in
+  the registry) only when that server runs Everon.
+- **Other terrains (e.g., Arland `4096 m` / `500 m` grid)** render a calibrated
+  Enfusion metric coordinate grid without fabricated satellite imagery. Configure
+  `GODMODE_TERRAIN_NAME`, `GODMODE_TERRAIN_SIZE`, and `GODMODE_TERRAIN_GRID_STEP`
+  (or `terrain: {id, name, size_m, basemap: "grid", grid_step_m}` in the
+  registry).
+
+Use **Filters** (collapsed by default on phones to preserve map viewport),
+**Focus players**, track search, and the **Unit inspector** to view faction,
+order, health, posture, and E/N/elevation coordinates. The dashboard uses live
+SITREP X/Z coordinates and skips unlocated tracks. **Fleet** summarizes
+reachability, freshness, probe latency, players/slots (when reported by A2S or
+configured via `GODMODE_MAX_PLAYERS` / `max_players`), AI counts, weather, and
+model status.
+
+Switch to **AI Ops** to see planner status, LLM latency, battle plan phase and
+planned orders, **Execution evidence** (game-reported `commands_executed`,
+recent command results, and tactic outcomes separated from planned intent), and
+recent operational activity. **Chat** sends advisory-only questions to the
+currently selected server's configured model without issuing game orders.
+
+The page refreshes the selected server every 10 seconds and polls the fleet
+every 15 seconds. After 75 seconds without a fresh SITREP, markers are labeled
+stale and dimmed. Switching servers cancels in-flight reads for the previous
+server so stale responses never overwrite the active view.
+
+Use **Controls** for per-game broadcast, weather, and in-game time overrides.
+Every write panel displays the visibly bound target server and disables writes
+when that server is offline or misconfigured. Raw allowlisted API views, manual
+JSON batches, and per-game session reset remain under **Diagnostics & advanced
+commands**. See the bundled [Everon map
+notice](../middleware/everon-map.NOTICE.md) for imagery and landmark licensing.
 
 For an install from a release archive, read the source SHA and tag from `RELEASE.json` instead of using Git.
 

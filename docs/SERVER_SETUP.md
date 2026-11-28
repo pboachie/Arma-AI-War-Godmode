@@ -2,7 +2,7 @@
 
 Start with the [middleware quick start](../README.md#start-the-middleware-on-a-linux-vps). This guide adds an optional, separately installed Arma Reforger dedicated server. For the documented layout, run the game process directly on the same Linux host as the loopback-published middleware. Use a non-root game service account. A game container or a game server on another host does not share the VPS loopback interface.
 
-The repo-root `compose.yml` is the middleware deployment. Do not start a second stack to reach the dashboard.
+The repo-root `compose.yml` is the middleware deployment. Do not start a second stack to reach the dashboard. When running a second Reforger server (e.g., a second terrain on the same PVE host), give each game server its own isolated middleware process, distinct API keys, distinct loopback/private port, and separate state volume, then register the peer server on the primary hub middleware via `GODMODE_GAMES_FILE` (see [`middleware/games.example.json`](../middleware/games.example.json) and [multi-server fleet mode](OPERATIONS.md#multi-server-fleet-mode)).
 
 ## 1. Install the dedicated server
 

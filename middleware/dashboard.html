@@ -232,6 +232,18 @@
     .map-scale { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
     .map-scale svg { display: block; color: var(--muted); }
     .map-match { border-radius: 0; margin-bottom: 0; }
+    .director-map-ring { fill: #191819b3; stroke: #a5bbff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .director-map-ring.sector { stroke-dasharray: 3 2; }
+    .director-map-label { fill: #a5bbff; stroke: #0a1410; stroke-width: 3; vector-effect: non-scaling-stroke; paint-order: stroke; text-anchor: middle; }
+    .director-card { overflow-wrap: anywhere; }
+    .director-card button, .director-card progress { margin-top: 6px; }
+    .director-card progress { display: block; width: 100%; accent-color: #a5bbff; }
+    .director-outcome[data-state="queued"], .director-outcome[data-state="stale"] { color: var(--amber); }
+    .director-outcome[data-state="applied"] { color: var(--green); }
+    .director-outcome[data-state="rejected"] { color: var(--red); }
+    .director-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; margin: 0; }
+    .director-facts dd { margin: 0; }
+    #director-ttl { max-width: 11ch; }
 
     /* Unit Inspector Card */
     .inspector-card { border-color: var(--border-strong); background: var(--bg-elev); }
@@ -330,7 +342,7 @@
       .workspace[data-mobile-view="author"] .map-window { min-height: 245px; height: clamp(245px, 40dvh, 420px); }
       .mobile-hidden { display: none !important; }
       nav.mobile-nav {
-        display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px;
+        display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px;
         position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
         background: rgba(11, 17, 14, .97); border-top: 1px solid var(--border-strong);
         padding: 5px 6px calc(6px + env(safe-area-inset-bottom));
@@ -379,7 +391,7 @@
       <form id="unlock-form" class="stack" autocomplete="off">
         <label for="admin-key">Admin API key</label>
         <input id="admin-key" type="password" required minlength="32" maxlength="128" autocomplete="off" spellcheck="false" autocapitalize="off">
-        <div><button id="unlock" type="submit" class="primary">Unlock</button></div>
+        <div><button id="unlock" type="submit" class="primary" disabled>Unlock</button></div>
       </form>
       <noscript><p>JavaScript is required to unlock and operate the dashboard.</p></noscript>
     </section>
@@ -445,6 +457,7 @@
                 <label><input id="show-labels" type="checkbox" checked>Labels</label>
                 <label title="Show the player's reported facing, not their field of view."><input id="show-heading" type="checkbox" checked>Player heading</label>
                 <label><input id="show-density" type="checkbox">Density</label>
+                <label><input id="show-director" type="checkbox">Director</label>
               </fieldset>
               <div class="filter-row">
                 <input id="track-filter" type="search" maxlength="80" placeholder="Filter tracks (name, faction, order)…" aria-label="Filter map tracks">
@@ -492,6 +505,7 @@
                 <g id="density-layer" pointer-events="none" aria-hidden="true"></g>
                 <g id="trail-layer" pointer-events="none" aria-hidden="true"></g>
                 <g id="heading-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="director-layer" pointer-events="none" aria-hidden="true"></g>
                 <g id="author-layer" pointer-events="none" aria-hidden="true"></g>
                 <g id="tactical-overlay" pointer-events="none" aria-hidden="true"></g>
                 <g id="marker-layer"></g>
@@ -544,6 +558,7 @@
             <button type="button" data-side-view="situation" aria-controls="view-situation" aria-pressed="true">Situation</button>
             <button type="button" data-side-view="operations" aria-controls="view-operations" aria-pressed="false">AI Ops</button>
             <button type="button" data-side-view="author" aria-controls="view-author" aria-pressed="false">Author</button>
+            <button type="button" id="tab-director" data-side-view="director" aria-controls="view-director" aria-pressed="false">Director</button>
             <button type="button" data-side-view="controls" aria-controls="view-controls" aria-pressed="false">Controls</button>
             <button type="button" data-side-view="chat" aria-controls="view-chat" aria-pressed="false">Chat</button>
             <button type="button" data-side-view="fleet" aria-controls="view-fleet" aria-pressed="false">Fleet</button>
@@ -580,6 +595,10 @@
 
           <div id="view-author" class="side-pane" hidden>
             <!-- GODMODE_DASHBOARD_AUTHOR_PANEL -->
+          </div>
+
+          <div id="view-director" class="side-pane" hidden>
+            <!-- GODMODE_DASHBOARD_DIRECTOR_PANEL -->
           </div>
 
           <div id="view-operations" class="side-pane" hidden>
@@ -707,15 +726,16 @@
             <section class="panel" aria-labelledby="chat-heading">
               <div class="bar">
                 <h2 id="chat-heading">Chat with the Game Master</h2>
-                <span id="chat-target-badge" class="badge">Advisory only</span>
+                <span id="chat-target-badge" class="badge">No game selected</span>
               </div>
-              <p class="meta">Ask about the selected server’s match state, decisions, or plans. Replies are advisory only and cannot issue game orders.</p>
+              <p class="meta">Ask about the match, or use Run in game to queue an action for this server. Try “Start the chaos”, “Set weather to Rainy”, or “Set time to 21:30”.</p>
               <ul id="chat-history" class="scroll-list" aria-label="Chat transcript"></ul>
               <form id="chat-form" class="stack">
-                <label for="chat-input">Ask the Game Master</label>
-                <textarea id="chat-input" maxlength="1000" rows="3" placeholder="What is the current objective, and what is the AI planning next?" required></textarea>
+                <label for="chat-input">Message the Game Master</label>
+                <textarea id="chat-input" maxlength="1000" rows="3" placeholder="What is the current objective? Or tell the Game Master what to change." required></textarea>
                 <div class="actions">
-                  <button id="chat-send" type="submit" class="primary">Send</button>
+                  <button id="chat-send" type="submit" value="ask">Ask</button>
+                  <button id="chat-run" type="submit" value="command" class="primary" disabled>Run in game</button>
                   <button id="chat-clear" type="button">Clear chat</button>
                 </div>
               </form>
@@ -744,6 +764,7 @@
     <button type="button" data-mobile-view="situation" aria-controls="view-situation" aria-pressed="false">Sitrep</button>
     <button type="button" data-mobile-view="operations" aria-controls="view-operations" aria-pressed="false">AI Ops</button>
     <button type="button" data-mobile-view="author" aria-controls="view-author" aria-pressed="false">Author</button>
+    <button type="button" data-mobile-view="director" aria-controls="view-director" aria-pressed="false">Director</button>
     <button type="button" data-mobile-view="controls" aria-controls="view-controls view-chat" aria-pressed="false">Controls</button>
   </nav>
 

@@ -31,6 +31,9 @@ VPS_FILES = (
     "middleware/arland-map.NOTICE.md",
     "middleware/arland-map.png",
     "middleware/dynamic_world.py",
+    "middleware/director_choice.py",
+    "middleware/match_director.py",
+    "middleware/operator_chat_actions.py",
     "middleware/intel_orders.py",
     "middleware/terrain_maps.py",
     "middleware/dashboard.html",
@@ -38,6 +41,8 @@ VPS_FILES = (
     "middleware/dashboard-author.css",
     "middleware/dashboard-author.html",
     "middleware/dashboard-author.js",
+    "middleware/dashboard-director.html",
+    "middleware/dashboard-director.js",
     "middleware/tactical-map.css",
     "middleware/tactical-map.html",
     "middleware/tactical-map.js",
@@ -55,6 +60,8 @@ VPS_FILES = (
     "middleware/tactical_objectives.py",
     "scripts/install-vps.sh",
     "scripts/stop.sh",
+    "scripts/evaluate_match_director.py",
+    "scripts/observe_match_director.py",
 )
 
 

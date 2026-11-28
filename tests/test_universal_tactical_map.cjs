@@ -283,6 +283,34 @@ test("a late reply is not reported against another game", async () => {
   assert.match(h.el("status").textContent, /Arland Conflict accepted 1 order/);
 });
 
+test("Escape cancels both the held pointer and its following synthetic click", async () => {
+  const h = harness();
+  const marker = h.marker("friendly:id:a");
+  await h.svg.emit("pointerdown", {target: marker, clientX: 250, clientY: 250});
+  await h.doc.emit("keydown", {key: "Escape", target: h.svg});
+  await h.svg.emit("pointerup", {target: marker, clientX: 250, clientY: 250});
+  await h.svg.emit("click", {target: marker, detail: 1});
+  assert.equal(h.controller.isSelected("friendly:id:a"), false);
+});
+
+test("a rejection after switching away and back does not re-open an old destination", async () => {
+  const h = harness();
+  let reject;
+  h.host.reply = () => new Promise((_, fail) => { reject = fail; });
+  await h.drag([250, 250], [100, 100], h.marker("friendly:id:a"));
+  const sent = h.confirm();
+  h.host.state = gameState({gameId: "everon", sessionId: "e1"});
+  h.controller.refresh();
+  h.host.state = gameState();
+  h.controller.refresh();
+  h.controller.select("friendly:id:b");
+  reject(new Error("Request did not land"));
+  await sent;
+  assert.match(h.el("status").textContent, /Request did not land/);
+  assert.equal(h.el("order").hidden, true);
+  assert.equal(h.controller.isSelected("friendly:id:b"), true);
+});
+
 test("a rejected order keeps the preview, and Escape or reset discards it", async () => {
   const h = harness();
   h.host.reply = async () => { throw new Error("The map order queue is full."); };

@@ -130,7 +130,20 @@ class IntelOrders:
             self._orders[row["id"]] = row
         return [self._public(row) for row in rows]
 
-    def take(self, report: DynamicWorldReport) -> list[dict]:
+    def queued_groups(self, report: DynamicWorldReport) -> set[str]:
+        if report is not self._recent():
+            return set()
+        self._expire(self._scope(report))
+        return {row["group_id"] for row in self._orders.values() if row["state"] == "queued"}
+
+    def recent_manual_groups(self, report: DynamicWorldReport) -> set[str]:
+        if report is not self._recent():
+            return set()
+        now, scope = self._clock(), self._scope(report)
+        return {row["group_id"] for row in self._orders.values() if row["scope"] == scope
+                and row["state"] == "dispatched" and now - row["sent_at"] < LIVE_SECONDS}
+
+    def take(self, report: DynamicWorldReport, blocked_groups: set[str] = frozenset()) -> list[dict]:
         if report is not self._recent():
             return []
         scope = self._scope(report)
@@ -142,7 +155,10 @@ class IntelOrders:
             if row["group_id"] not in self._groups:
                 row["state"] = "unavailable"
                 continue
+            if row["group_id"] in blocked_groups:
+                continue
             row["state"] = "dispatched"
+            row["sent_at"] = self._clock()
             commands.append({"command_type": row["order"], "unit_id": row["group_id"],
                              "target_position": f'{row["x"]:.1f},0,{row["z"]:.1f}',
                              "parameters": "", "narrative": "", "reasoning": ""})
@@ -152,7 +168,7 @@ class IntelOrders:
 
     @staticmethod
     def _public(row: dict) -> dict:
-        return {key: value for key, value in row.items() if key not in ("scope", "expires_at")}
+        return {key: value for key, value in row.items() if key not in ("scope", "expires_at", "sent_at")}
 
     def view(self) -> dict:
         live = self._recent()

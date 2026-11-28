@@ -16,7 +16,16 @@ Use the same middleware release for all instances, but give each game its own mi
 
 For same-host native services, your private middleware endpoints can be loopback ports like 8080, 8081, and 8082. If the hub and peers run in different Docker containers, the hub's loopback is not the peers'. Use a shared, private Docker network and stable peer hostnames. Configure the hubs and peer credentials server-side with [the fleet registry example](../middleware/games.example.json) and [operator runbook](OPERATIONS.md#multi-server-fleet-mode).
 
-On a phone, choose a server from the compact selector and use the bottom navigation to switch between **Map**, **Fleet**, **Sitrep**, **AI Ops**, **Author**, and **Controls**. Controls also contains chat. Author keeps the map visible for placement. Old Field Intelligence links open the same dashboard on the bookmarked game.
+On a phone, choose a server from the compact selector and use the bottom navigation to switch between **Map**, **Fleet**, **Sitrep**, **AI Ops**, **Author**, **Director**, and **Controls**. Controls also contains chat. Author keeps the map visible for placement. Old Field Intelligence links open the same dashboard on the bookmarked game.
+
+## Run an action from chat
+
+In **Chat**, check the selected game. **Ask** explains the match without changing it. **Run in game** queues a supported action for the current match.
+
+- **Start the chaos** opens one authored hold on a compatible Dynamic World match. Without that support, it queues an in-game announcement and storm weather if the game allows it.
+- **Set weather to Rainy**, **Set time to 21:30**, and **Broadcast: Rally at the next objective** work without a model. A configured model can interpret other requests as one supported action, including waypoints for eligible reported squads.
+
+Watch **Author** for an objective acknowledgement and the map for waypoint receipts. Queued does not mean the game has applied the action. **Director** still controls its own Off, Observe, Assist, and Auto modes, budgets, and group reservations. [Match Director protocol](DIRECTOR_PROTOCOL.md)
 
 ## Author a Dynamic World objective
 

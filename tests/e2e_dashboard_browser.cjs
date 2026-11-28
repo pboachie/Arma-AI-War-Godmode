@@ -12,6 +12,7 @@
  *  - Switching to Arland relief, color/grid modes, and mismatched map gating
  *  - Box/multi-select, context previews, squad dragging, explicit batch confirmation
  *  - Dynamic World authoring and private draft opt-in on the same unlocked page
+ *  - Match Director controls and explicit Game Master chat actions scoped to one game
  *  - A touch-only path for area selection and order previews
  *  - Per-game write isolation (Arland weather + broadcast never leak to Everon)
  *  - Fleet overview isolation (live Everon, live Arland, offline peer, misconfigured entry)
@@ -31,6 +32,9 @@ const VENV_PY = process.platform === "win32"
   ? path.join(ROOT, ".venv", "Scripts", "python.exe")
   : path.join(ROOT, ".venv", "bin", "python");
 const PYTHON = fs.existsSync(VENV_PY) ? VENV_PY : "python";
+const fetch = (url, options = {}) => globalThis.fetch(url, {
+  ...options, signal: options.signal || AbortSignal.timeout(12000),
+});
 
 const HUB_ADMIN = "e2e_hub_admin_key_" + "a".repeat(32);
 const HUB_GAME = "e2e_hub_game_key_" + "g".repeat(32);
@@ -54,6 +58,11 @@ function freePort() {
 }
 
 function findBrowser() {
+  const override = process.env.AIWAR_E2E_BROWSER;
+  if (override) {
+    if (fs.existsSync(override)) return override;
+    throw new Error("AIWAR_E2E_BROWSER points to a missing executable");
+  }
   const candidates = process.platform === "win32"
     ? [
         "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
@@ -71,7 +80,7 @@ async function waitForHttp(url, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, {signal: AbortSignal.timeout(1200)});
       if (res.ok) return res;
     } catch {}
     await new Promise(r => setTimeout(r, 120));
@@ -92,8 +101,9 @@ class CDPClient {
     this.ws.addEventListener("message", event => {
       const msg = JSON.parse(String(event.data));
       if (msg.id && this.pending.has(msg.id)) {
-        const {resolve, reject} = this.pending.get(msg.id);
+        const {resolve, reject, timer} = this.pending.get(msg.id);
         this.pending.delete(msg.id);
+        clearTimeout(timer);
         if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
         else resolve(msg.result);
       } else if (msg.method && this.listeners.has(msg.method)) {
@@ -108,7 +118,11 @@ class CDPClient {
   send(method, params = {}) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, {resolve, reject});
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("Browser protocol timed out: " + method));
+      }, 10000);
+      this.pending.set(id, {resolve, reject, timer});
       this.ws.send(JSON.stringify({id, method, params}));
     });
   }
@@ -169,6 +183,9 @@ function touch(cdp, type, point) {
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "arma-e2e-"));
   const procs = [];
+  const consoleErrors = [], pageErrors = [], refreshResponses = [];
+  let fixtureIntelligence;
+  const middlewareLogs = new Map();
   let cdp = null;
   let browserProc = null;
 
@@ -240,9 +257,10 @@ async function main() {
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
-      // A stopped pipe reader can block Hypercorn when proxy requests are logged.
-      child.stdout.resume();
-      child.stderr.resume();
+      // Do not leave Windows pipe writers blocked on an undrained fixture log.
+      const read = data => middlewareLogs.set(name, ((middlewareLogs.get(name) || "") + data).slice(-2000));
+      child.stdout.on("data", read);
+      child.stderr.on("data", read);
       procs.push(child);
       return child;
     };
@@ -271,6 +289,14 @@ async function main() {
       const r = await fetch(origin + "/api/dashboard/intel", {headers: {"X-API-Key": adminKey}});
       assert.equal(r.status, 200);
       return r.json();
+    };
+    fixtureIntelligence = async () => {
+      const peer = await intel(peerOrigin, PEER_ADMIN);
+      const path = "/api/dashboard/games/arland/field/intel";
+      const scoped = await fetch(hubOrigin + path, {headers: {"X-API-Key": HUB_ADMIN}, signal: AbortSignal.timeout(5000)});
+      const game = await fetch(peerOrigin + "/api/game-state", {headers: {"X-API-Key": PEER_ADMIN}});
+      const headings = (await game.json()).state?.players.map(row => row.heading ?? null);
+      return {peer, scopedStatus: scoped.status, scoped: await scoped.json(), headings};
     };
 
     // Seed distinct live SITREPs on Everon and Arland
@@ -328,6 +354,7 @@ async function main() {
       dynamic_world: ARLAND_SCOPE,
     };
     await seed(peerPort, PEER_GAME, peerReport);
+    assert.deepEqual((await intel(peerOrigin, PEER_ADMIN)).live?.groups, ["ar-blu-1", "ar-red-1"]);
     const privateTitle = "Private fixture cache";
     const secret = await fetch(peerOrigin + "/api/dashboard/content/drafts", {
       method: "POST", headers: {"X-API-Key": PEER_ADMIN, "Content-Type": "application/json"},
@@ -360,9 +387,6 @@ async function main() {
     cdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
     await cdp.ready;
 
-    const consoleErrors = [];
-    const pageErrors = [];
-    const refreshResponses = [];
     cdp.on("Runtime.consoleAPICalled", p => {
       if (p.type === "error") consoleErrors.push(JSON.stringify(p.args));
     });
@@ -388,7 +412,7 @@ async function main() {
     });
 
     await cdp.send("Page.navigate", {url: `http://127.0.0.1:${hubPort}/dashboard`});
-    await cdp.waitUntil("Boolean(document.getElementById('admin-key'))", "unlock screen");
+    await cdp.waitUntil("document.readyState !== 'loading' && document.getElementById('unlock')?.disabled === false", "initialized unlock screen");
 
     // Unlock dashboard with hub admin key
     await cdp.eval(`(() => {
@@ -528,7 +552,7 @@ async function main() {
         dashboard, consoleErrors, pageErrors, refreshResponses, scopedStatus: scoped.status, intel: await scoped.json(),
       }), {cause: error});
     }
-    await cdp.waitUntil("document.querySelector('.player-heading')?.getAttribute('transform').endsWith('rotate(270)')", "next game report rotates the cone toward west");
+    await cdp.waitUntil("document.querySelector('.player-heading')?.getAttribute('transform').endsWith('rotate(270)')", "next game report rotates the cone toward west", 15000);
 
     // Authoring reuses the unlocked fleet session and the same calibrated map.
     await cdp.eval(`document.querySelector('[data-side-view="author"]').click(); window.scrollTo(0,0);`);
@@ -544,7 +568,11 @@ async function main() {
       const title = document.getElementById('draft-title');
       title.value = 'Universal dashboard hold';
       title.dispatchEvent(new Event('input', {bubbles: true}));
-      document.getElementById('author-form').requestSubmit();
+      const form = document.getElementById('author-form');
+      if (!form.checkValidity()) {
+        throw new Error('Author fixture form is invalid: ' + Array.from(form.querySelectorAll(':invalid')).map(el => el.id).join(', '));
+      }
+      form.requestSubmit();
     })()`);
     await cdp.waitUntil("document.getElementById('draft-list').textContent.includes('Universal dashboard hold')", "Author saves on Arland");
     const contents = async (origin, key) => (await fetch(origin + "/api/dashboard/content", {headers: {"X-API-Key": key}})).json();
@@ -580,6 +608,31 @@ async function main() {
     assert.equal(hubPending.weather_command, "");
     assert.equal(peerPending.narrative_broadcast, "Arland E2E Broadcast");
     assert.equal(peerPending.weather_command, "Storm");
+
+    await cdp.eval(`document.querySelector('[data-side-view="director"]').click()`);
+    await cdp.waitUntil("document.getElementById('director-current-mode').textContent.includes('Off')", "Director stays on the unified page");
+    await cdp.eval(`(() => {
+      const select = document.getElementById('director-mode');
+      select.value = 'observe';
+      select.dispatchEvent(new Event('change'));
+      document.getElementById('director-mode-form').requestSubmit();
+    })()`);
+    await cdp.waitUntil("document.getElementById('director-current-mode').textContent.includes('Observe')", "selected Arland Director accepts its mode");
+    const directorState = async (origin, key) => (await fetch(origin + "/api/dashboard/director", {
+      headers: {"X-API-Key": key},
+    })).json();
+    assert.equal((await directorState(peerOrigin, PEER_ADMIN)).mode, "observe");
+    assert.equal((await directorState(hubOrigin, HUB_ADMIN)).mode, "off");
+
+    await cdp.eval(`document.querySelector('[data-side-view="chat"]').click()`);
+    await cdp.waitUntil("!document.getElementById('chat-run').disabled", "chat can act on the current fresh match");
+    await cdp.eval("document.getElementById('chat-input').value = 'Start the caos'; document.getElementById('chat-run').click()");
+    await cdp.waitUntil("document.getElementById('chat-history').textContent.includes('Queued a live US hold')", "chat queues a real Dynamic World action");
+    const chaosDraft = (await contents(peerOrigin, PEER_ADMIN)).drafts.find(row => row.node.title.startsWith("Chaos"));
+    assert.equal(chaosDraft.delivery.state, "queued");
+    assert.equal((await contents(hubOrigin, HUB_ADMIN)).drafts.length, 0);
+    const chaosDispatch = await seed(peerPort, PEER_GAME, peerReport);
+    assert.equal(chaosDispatch.dynamic_world_sync.node_id, chaosDraft.node_id);
 
     // Verify AI Ops shows execution evidence truthfully
     await cdp.eval(`document.querySelector('[data-side-view="operations"]').click()`);
@@ -699,7 +752,7 @@ async function main() {
       })()`);
       await cdp.waitUntil("document.getElementById('header-title').textContent === 'Everon Operations'", `mobile switch to Everon at ${w}px`);
 
-      for (const tab of ["fleet", "situation", "operations", "author", "controls"]) {
+      for (const tab of ["fleet", "situation", "operations", "author", "director", "controls"]) {
         const res = await cdp.eval(`(() => {
           document.querySelector('[data-mobile-view="${tab}"]').click();
           return {
@@ -714,7 +767,7 @@ async function main() {
         })()`);
         assert.equal(res.overflowX, false, `${tab} view overflowed at ${w}px (${res.scrollWidth} > ${res.innerWidth})`);
         if (tab === "controls") {
-          assert.equal(res.chatVisible, true, "Advisory chat should be accessible in mobile Controls view");
+          assert.equal(res.chatVisible, true, "Game Master chat should be accessible in mobile Controls view");
         }
         if (tab === "author") {
           assert.equal(res.authorVisible && res.mapVisible, true, "Author must retain the map on a phone");
@@ -725,6 +778,15 @@ async function main() {
     assert.deepEqual(consoleErrors, [], "Expected zero console errors: " + consoleErrors.join("; "));
     assert.deepEqual(pageErrors, [], "Expected zero uncaught page errors: " + pageErrors.join("; "));
     console.log("PASS: Isolated headless browser E2E checks passed across desktop (1280x800) and phones (360x740, 412x915).");
+  } catch (error) {
+    if (cdp) {
+      const status = await cdp.eval("Object.fromEntries(['status', 'freshness-text', 'author-status', 'author-context', 'director-status', 'chat-status', 'tm-status', 'tm-summary'].map(id => [id, document.getElementById(id)?.textContent]))").catch(() => null);
+      const bearing = await cdp.eval("({enabled: document.getElementById('show-heading')?.checked, cones: Array.from(document.querySelectorAll('.player-heading'), p => p.getAttribute('transform'))})").catch(() => null);
+      const intel = await fixtureIntelligence?.().catch(error => error.message);
+      if (status) console.error("Fixture dashboard status:", JSON.stringify({status, bearing, pageErrors, consoleErrors, refreshResponses, intel}));
+    }
+    for (const [name, log] of middlewareLogs) console.error("Fixture middleware log from " + name + "\n" + log.trim());
+    throw error;
   } finally {
     if (cdp) cdp.close();
     if (browserProc) try { browserProc.kill(); } catch {}

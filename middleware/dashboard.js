@@ -6,8 +6,8 @@
   const VALID_GAME_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
   const VALID_GROUP_ID = /^[a-zA-Z0-9_.:-]{1,64}$/;
   const MAP_PROFILES_PATH = "/api/dashboard/maps";
-  const FIELD_READS = new Set(["content", "secrets", "intel"]);
-  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders"]);
+  const FIELD_READS = new Set(["content", "secrets", "intel", "director"]);
+  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders", "director-action"]);
   const DIAGNOSTIC_VIEWS = new Set([
     "game", "commands", "tactical", "plan", "campaign", "health", "stats", "metrics",
     "server", "serverMetrics", "rcon", "behavior", "logs", "agents", "replays", "reports",
@@ -159,7 +159,8 @@
       if (!entry || typeof entry !== "object") return [];
       const batch = entry.commands;
       const commands = array(Array.isArray(batch) ? batch : batch?.commands);
-      const headline = entry.source === "manual" ? "Admin queued" : "Game Master";
+      const headline = entry.source === "manual" ? "Admin queued"
+        : entry.source === "operator_chat" ? "Game Master chat queued" : "Game Master";
       const items = commands.slice(0, 8).flatMap(row => {
         const action = label(row?.command_type);
         if (!action) return [];
@@ -250,13 +251,13 @@
       if (snap && VALID_GAME_ID.test(snap[1])) return true;
       const diag = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/data\/([A-Za-z]+)$/.exec(path);
       if (diag && VALID_GAME_ID.test(diag[1]) && DIAGNOSTIC_VIEWS.has(diag[2])) return true;
-      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z]+)$/.exec(path);
+      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z-]+)$/.exec(path);
       if (field && FIELD_READS.has(field[2])) return true;
       return false;
     }
     if (method === "POST") {
       const write = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/(manual-command|chat|reset)$/.exec(path);
-      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z]+)$/.exec(path);
+      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z-]+)$/.exec(path);
       return Boolean((write && VALID_GAME_ID.test(write[1])) || (field && FIELD_WRITES.has(field[2])));
     }
     return false;
@@ -313,7 +314,7 @@
   let activeTerrain = terrainConfigFor(null, "auto", defaultTerrainHint);
   const mapBlobUrls = new Map();
   const mapProfiles = new Map();
-  let mapReady = false, tactics, author;
+  let mapReady = false, tactics, author, director;
   let activeSideView = "situation", activeMobileView = "map";
   let transcriptsByGame = new Map();
   let camera = {x: WORLD / 2, y: WORLD / 2, span: WORLD};
@@ -334,6 +335,7 @@
   const sameTerrain = (a, b) => a.id === b.id && a.basemap === b.basemap && a.size_m === b.size_m
     && a.grid_step_m === b.grid_step_m;
   const authorVisible = () => Boolean(session?.unlocked && !byId("view-author").hidden);
+  const directorVisible = () => Boolean(session?.unlocked && !byId("view-director").hidden);
 
   function mapMismatch() {
     const expected = reportedTerrainId() || currentGame()?.terrain?.id;
@@ -351,6 +353,13 @@
       gameId: selectedGameId, gameName: currentGame()?.name || selectedGameId,
       terrainId, terrainName: activeTerrain.name, sessionId, calibrated, canActivate,
     };
+  }
+
+  function liveChatMatch() {
+    const missionId = gameSnapshot()?.state?.mission_id;
+    return currentSnap?.reachability === "online" && freshness(reportAge()) === "live" && missionId
+      ? {mission_id: missionId, dynamic_session_id: mapScope()?.session_id ?? null}
+      : null;
   }
 
   function tacticalState() {
@@ -447,7 +456,7 @@
   function clearMapLayers() {
     byId("basemap").removeAttribute("href");
     byId("grid-canvas").hidden = true;
-    for (const id of ["grid-layer", "place-layer", "density-layer", "trail-layer", "heading-layer", "author-layer", "tactical-overlay", "marker-layer"]) {
+    for (const id of ["grid-layer", "place-layer", "density-layer", "trail-layer", "heading-layer", "author-layer", "director-layer", "tactical-overlay", "marker-layer"]) {
       byId(id).replaceChildren();
     }
     byId("map-scale").hidden = true;
@@ -485,6 +494,7 @@
     transcriptsByGame = new Map();
     tactics?.reset();
     author?.reset();
+    director?.reset();
     clearMapLayers();
     revokeMapBlobs();
     mapProfiles.clear();
@@ -507,7 +517,7 @@
     mapAppearance.value = "color";
     byId("track-mobility").value = "all";
     for (const input of layerInputs) input.checked = input.defaultChecked;
-    for (const id of ["show-labels", "show-heading", "show-density"]) byId(id).checked = byId(id).defaultChecked;
+    for (const id of ["show-labels", "show-heading", "show-density", "show-director"]) byId(id).checked = byId(id).defaultChecked;
     activeSideView = "situation";
     activeMobileView = "map";
     applyViewVisibility();
@@ -537,10 +547,12 @@
     }
     const mapCol = byId("map-column");
     const sideCol = byId("side-column");
+    const hadDirector = directorVisible();
     const panes = {
       situation: byId("view-situation"),
       operations: byId("view-operations"),
       author: byId("view-author"),
+      director: byId("view-director"),
       controls: byId("view-controls"),
       chat: byId("view-chat"),
       fleet: byId("view-fleet"),
@@ -570,6 +582,7 @@
       }
     }
     author?.sync();
+    if (!hadDirector && directorVisible()) void director?.refresh();
     tactics?.refresh();
     if (!mapCol.classList.contains("mobile-hidden")) scheduleDraw();
   }
@@ -637,6 +650,7 @@
     tactics?.refresh();
     renderTrackViews();
     author?.sync();
+    director?.sync();
     scheduleDraw();
   }
 
@@ -908,6 +922,7 @@
       drawMarkers();
       tactics?.drawOverlay();
       author?.draw();
+      director?.draw();
     });
   }
 
@@ -1112,14 +1127,14 @@
       labelEl.textContent = "Write target: none selected";
       stateEl.textContent = "Unavailable";
       banner.dataset.blocked = "true";
-      chatBadge.textContent = "Advisory only";
+      chatBadge.textContent = "No game selected";
       return;
     }
 
     const reach = currentSnap?.reachability;
     const blocked = !game.configured || reach === "unreachable" || reach === "auth_error";
     labelEl.textContent = "Write target: " + game.name + " (" + game.id + ")";
-    chatBadge.textContent = "Advisory · " + game.name;
+    chatBadge.textContent = game.name;
     banner.dataset.blocked = String(blocked);
     stateEl.className = "badge " + (blocked ? "err" : "ok");
     stateEl.textContent = !game.configured ? "Misconfigured"
@@ -1210,7 +1225,7 @@
       addStat("Weather", [clean(f?.weather), formatTime(f?.time_of_day)].filter(Boolean).join(" ") || "—");
       addStat("Model", clean(f?.model) || clean(f?.llm_provider) || "—");
       addStat("Cmds Exec", f?.commands_executed !== null && f?.commands_executed !== undefined ? String(f.commands_executed) : "—");
-      addStat("Server FPS", Number.isFinite(f?.server_fps) ? String(Math.round(f.server_fps)) : "—");
+      addStat("Reported FPS", state === "live" && Number.isFinite(f?.server_fps) ? String(Math.round(f.server_fps)) : "—");
       card.append(dl);
 
       const foot = document.createElement("div");
@@ -1227,7 +1242,12 @@
 
     tabsEl.replaceChildren(...tabNodes);
     selectEl.replaceChildren(...options);
-    if (prevSelect) selectEl.value = prevSelect;
+    if (!prevSelect) {
+      const placeholder = new Option("Choose a game", "");
+      placeholder.disabled = true;
+      selectEl.prepend(placeholder);
+    }
+    selectEl.value = prevSelect;
     fleetCards.replaceChildren(...cards);
     byId("fleet-summary-badge").textContent = games.length + " server" + (games.length === 1 ? "" : "s")
       + " · " + onlineCount + " online" + (hasPlayerCount ? " · " + totalPlayers + " players" : "");
@@ -1275,7 +1295,9 @@
       : (maxSlots ? "— / " + maxSlots : "—");
     const pSub = [];
     if (Number.isFinite(state?.mission_time_seconds) && state.mission_time_seconds > 0) pSub.push("T+" + formatDuration(state.mission_time_seconds));
-    if (Number.isFinite(state?.server_fps)) pSub.push(Math.round(state.server_fps) + " FPS");
+    if (currentSnap?.reachability === "online" && freshness(reportAge()) === "live" && Number.isFinite(state?.server_fps)) {
+      pSub.push(Math.round(state.server_fps) + " FPS reported");
+    }
     byId("kpi-players-sub").textContent = pSub.join(" · ") || (state ? "Active report" : "Awaiting SITREP");
 
     const fCount = state ? array(state.friendly_units).length : null;
@@ -1424,7 +1446,8 @@
       const row = node("li");
       row.dataset.role = msg.role;
       row.append(
-        node("p", msg.role === "user" ? "You" : "Game Master (advisory)", "tag meta"),
+        node("p", msg.role === "user" ? (msg.command ? "You · Run in game" : "You")
+          : msg.queued ? "Game Master · Queued" : "Game Master", "tag meta"),
         node("p", msg.text, "wrap-text")
       );
       if (msg.role === "assistant") {
@@ -1439,6 +1462,9 @@
     const reach = currentSnap?.reachability;
     const blocked = !game?.configured || reach === "unreachable" || reach === "auth_error";
     byId("chat-send").disabled = Boolean(session?.chatting) || blocked;
+    byId("chat-run").disabled = Boolean(session?.chatting) || blocked || !liveChatMatch();
+    byId("chat-run").title = liveChatMatch() ? "Queue an action for " + (game?.name || "this game")
+      : "Waiting for a fresh game report";
     byId("chat-clear").disabled = Boolean(session?.chatting) || list.length === 0;
   }
 
@@ -1491,7 +1517,10 @@
       }
       renderSwitcherAndFleet();
     } catch {
-      // Fleet poll failure is non-fatal; selected server poll reports its own status.
+      if (active === session && id === fleetSerial) {
+        fleetById.clear();
+        renderSwitcherAndFleet();
+      }
     }
   }
 
@@ -1505,7 +1534,6 @@
     active.refreshSeq = myRefresh;
     active.refreshingForSerial = serial;
     byId("refresh").disabled = true;
-    void refreshIntel();
     try {
       const path = "/api/dashboard/games/" + encodeURIComponent(targetId) + "/snapshot";
       const snap = await request(active, path, "GET", undefined, gameAbort?.signal);
@@ -1515,7 +1543,9 @@
       if (!sameTerrain(activeTerrain, desiredTerrain())) void configureTerrain(false);
       renderSelectedGame();
       void refreshDebug();
+      void refreshIntel();
       if (authorVisible()) void author?.refresh();
+      void director?.refresh();
       if (snap.reachability === "online") {
         showStatus("Synced " + (currentGame()?.name || targetId) + " at " + new Date().toLocaleTimeString());
       } else {
@@ -1563,9 +1593,11 @@
     selection = "";
     tactics?.reset();
     author?.reset();
+    director?.reset();
     terrainSelect.value = "auto";
     byId("track-filter").value = "";
     byId("track-mobility").value = "all";
+    byId("chat-input").value = "";
     byId("detail").textContent = "Loading raw data…";
     for (const id of ["quick-status", "operator-status", "chat-status"]) showStatus("", false, id);
     renderSwitcherAndFleet();
@@ -1624,7 +1656,8 @@
       active.unlocked = true;
       games = array(discovery?.games);
       const requested = new URL(location.href).searchParams.get("game");
-      const defaultId = games.find(g => g.id === requested)?.id || discovery?.default_game_id || games[0]?.id || "";
+      const defaultId = requested === null ? (discovery?.default_game_id || games[0]?.id || "")
+        : (games.find(g => g.id === requested)?.id || "");
       if (clean(discovery?.registry_error, 200)) {
         byId("registry-banner").textContent = "Registry warning: " + clean(discovery.registry_error, 200);
         byId("registry-banner").hidden = false;
@@ -1640,7 +1673,13 @@
       timer = setInterval(() => { void refreshSelected(); }, 10000);
       fleetTimer = setInterval(() => { void refreshFleet(); }, 15000);
       void loadMapProfiles(active);
-      await selectGame(defaultId);
+      if (defaultId) await selectGame(defaultId);
+      else {
+        renderSwitcherAndFleet();
+        renderSelectedGame();
+        setMapOverlay("Select a game to open its tactical map.");
+        showStatus(requested ? "That bookmarked game is not in the fleet. Select a server." : "No game selected.");
+      }
       void refreshFleet();
     } catch {
       if (active === session) lock("Could not unlock the dashboard. Check the middleware connection.", true);
@@ -1730,6 +1769,7 @@
         currentSnap = null;
         tactics?.reset();
         author?.reset();
+        director?.reset();
         renderSelectedGame();
         showStatus("Session data reset for " + targetName + ".", false, "operator-status");
         await refreshSelected();
@@ -1745,7 +1785,7 @@
     }
   });
 
-  // Advisory Game Master chat (bound per selected game)
+  // Questions and explicit commands use the selected game's one chat transcript.
   byId("chat-form").addEventListener("submit", async event => {
     event.preventDefault();
     const active = session;
@@ -1753,24 +1793,29 @@
     if (!active?.unlocked || !targetId || active.chatting) return;
     const field = byId("chat-input");
     const question = clean(field.value, 1000);
-    if (!question) return showStatus("Enter a question.", true, "chat-status");
+    if (!question) return showStatus("Enter a message.", true, "chat-status");
+    const command = event.submitter?.value === "command";
+    const match = command ? liveChatMatch() : null;
+    if (command && !match) return showStatus("Refresh for a live match report first.", true, "chat-status");
     active.chatting = true;
     field.disabled = true;
     renderChat();
-    showStatus("Waiting for the Game Master (" + (currentGame()?.name || targetId) + ")…", false, "chat-status");
+    showStatus((command ? "Preparing an action for " : "Waiting for the Game Master on ")
+      + (currentGame()?.name || targetId) + "…", false, "chat-status");
     const path = "/api/dashboard/games/" + encodeURIComponent(targetId) + "/chat";
     try {
       const prior = currentTranscript(targetId);
       const messages = prior.slice(-4).map(item => ({role: item.role, text: item.text.slice(0, 1600)}));
       messages.push({role: "user", text: question});
-      const answer = await request(active, path, "POST", JSON.stringify({messages}));
+      const answer = await request(active, path, "POST", JSON.stringify(command ? {messages, mode: "command", match} : {messages}));
       if (active !== session) return;
-      const updated = [...prior.slice(-22), messages.at(-1),
-        {role: "assistant", text: clean(answer.reply, 3000), age: answer.report_age_seconds}];
+      const updated = [...prior.slice(-22), {...messages.at(-1), command},
+        {role: "assistant", text: clean(answer.reply, 3000), age: answer.report_age_seconds, queued: answer.queued === true}];
       transcriptsByGame.set(targetId, updated);
       if (targetId === selectedGameId) {
         field.value = "";
         showStatus("", false, "chat-status");
+        if (answer.queued) void refreshSelected();
       }
     } catch (error) {
       if (active === session && targetId === selectedGameId) showStatus(error.message, true, "chat-status");
@@ -1815,6 +1860,14 @@
     onAuthorPoint: point => author.place(point),
     queueOrders: queueMapOrders,
     refreshOrders: refreshIntel,
+  });
+  director = globalThis.AIWarDashboardDirector.mount({
+    getState: () => ({
+      ...mapContext(), visible: directorVisible(), configured: Boolean(currentGame()?.configured),
+      scope: mapScope(), age: reportAge(),
+      offline: Boolean(currentSnap && (!currentSnap.sections?.game?.ok || currentSnap.reachability !== "online")),
+    }),
+    request: requestField, scheduleDraw, showStatus, node, svgNode,
   });
 
   svg.addEventListener("wheel", event => {
@@ -1886,4 +1939,5 @@
     byId("admin-key").focus();
   });
   window.addEventListener("pagehide", () => lock());
+  byId("unlock").disabled = false;
 })();

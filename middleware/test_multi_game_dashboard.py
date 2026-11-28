@@ -197,15 +197,17 @@ def test_one_private_dashboard_shell_and_a_narrow_legacy_redirect(monkeypatch, t
         source = ROOT / "middleware"
         assets = {name: (source / name).read_text(encoding="utf-8") for name in (
             "tactical-map.html", "tactical-map.css", "tactical-map.js",
-            "dashboard-author.html", "dashboard-author.css", "dashboard-author.js", "dashboard.js")}
+            "dashboard-author.html", "dashboard-author.css", "dashboard-author.js",
+            "dashboard-director.html", "dashboard-director.js", "dashboard.js")}
         for name, text in assets.items():
             assert html.count(text) == 1, name
         style = html[html.index("<style"):html.index("</style>")]
         assert assets["tactical-map.css"] in style and assets["dashboard-author.css"] in style
-        script = "\n".join(assets[name] for name in ("tactical-map.js", "dashboard-author.js", "dashboard.js"))
+        script = "\n".join(assets[name] for name in (
+            "tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard.js"))
         assert script in html[html.index("<script"):]
         for marker in ("GODMODE_CSP_NONCE", "GODMODE_DASHBOARD_SCRIPT", "GODMODE_TACTICAL_MAP_",
-                       "GODMODE_DASHBOARD_AUTHOR_"):
+                       "GODMODE_DASHBOARD_AUTHOR_", "GODMODE_DASHBOARD_DIRECTOR_"):
             assert marker not in html, marker
         for secret in (HUB_ADMIN, HUB_GAME):
             assert secret not in html
@@ -272,6 +274,41 @@ def test_trusted_private_target_validation_rejects_public_and_metadata():
     ):
         origin, err = game_registry.validate_remote_base_url(rejected)
         assert origin is None and err is not None, rejected
+
+
+def test_parallel_fleet_reads_are_bounded_per_peer():
+    async def check():
+        release_a, full_a = asyncio.Event(), asyncio.Event()
+        in_flight_a = peak_a = 0
+
+        async def handle(request):
+            nonlocal in_flight_a, peak_a
+            if request.url.port == 18001:
+                in_flight_a += 1
+                peak_a = max(peak_a, in_flight_a)
+                if in_flight_a == 3:
+                    full_a.set()
+                try:
+                    await release_a.wait()
+                finally:
+                    in_flight_a -= 1
+            return httpx.Response(200, json={"ok": True})
+
+        manager = game_registry.RegistryManager(lambda _: httpx.MockTransport(handle))
+        terrain = game_registry.TerrainConfig("arland", "Arland", 4096, "arland", 500)
+        a, b = (game_registry.GameEntry(str(port), "peer", "remote", False, "", terrain, None,
+                                       f"http://127.0.0.1:{port}", PEER_ADMIN) for port in (18001, 18002))
+        reads = [asyncio.create_task(manager.remote_request(a, "GET", "/api/health")) for _ in range(7)]
+        try:
+            await asyncio.wait_for(full_a.wait(), 2)
+            assert (await asyncio.wait_for(manager.remote_request(b, "GET", "/api/health"), 2))[0] == 200
+            assert peak_a == 3
+        finally:
+            release_a.set()
+            await asyncio.gather(*reads)
+        assert peak_a == 3
+
+    asyncio.run(check())
 
 
 def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch, tmp_path):
@@ -507,6 +544,20 @@ def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch
             assert [row["state"] for row in hub_client.get(
                 field_path + "intel", headers=HUB_ADMIN_HEADER).json()["orders"]] == ["dispatched", "dispatched"]
 
+            # Director mode is an admin-only action on the selected game.
+            director_write = {"action": "set_mode", "mode": "observe"}
+            assert hub_client.post(field_path + "director-action", headers=HUB_GAME_HEADER,
+                                   json=director_write).status_code == 401
+            assert hub_client.post(field_path + "director-action", headers=HUB_ADMIN_HEADER,
+                                   json=director_write).json()["mode"] == "observe"
+            peer_director = hub_client.get(field_path + "director", headers=HUB_ADMIN_HEADER)
+            assert peer_director.status_code == 200 and peer_director.json()["mode"] == "observe"
+            assert hub_client.get("/api/dashboard/games/everon/field/director",
+                                  headers=HUB_ADMIN_HEADER).json()["mode"] == "off"
+            assert hub_client.get(field_path + "director-replay", headers=HUB_ADMIN_HEADER).json() == {
+                "schema_version": 1, "frames": [],
+            }
+
             # Writes to Arland ONLY affect Arland, never Everon!
             write_ar = hub_client.post(
                 "/api/dashboard/games/arland/manual-command",
@@ -583,6 +634,8 @@ def test_packaging_and_docker_include_paths_match_dashboard_assets():
         "server.py",
         "auth.py",
         "game_registry.py",
+        "match_director.py",
+        "director_choice.py",
         "dashboard.html",
         "dashboard.js",
         "dashboard-author.css",
@@ -591,6 +644,11 @@ def test_packaging_and_docker_include_paths_match_dashboard_assets():
         "tactical-map.css",
         "tactical-map.html",
         "tactical-map.js",
+        "dashboard-director.html",
+        "dashboard-director.js",
+        "director_choice.py",
+        "match_director.py",
+        "operator_chat_actions.py",
         "everon-map.jpg",
         "everon-map.NOTICE.md",
     )

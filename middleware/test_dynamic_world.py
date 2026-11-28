@@ -76,6 +76,28 @@ def node_report(draft, state, progress=0):
     return {"node_id": draft["node_id"], "state": state, "progress_pct": progress}
 
 
+def test_start_the_caos_creates_one_queued_native_hold_without_a_model(dynamic_app):
+    world = report("arland", "chat-world")
+    body = {"messages": [{"role": "user", "text": "Start the caos"}], "mode": "command",
+            "match": {"mission_id": "legacy-mission", "dynamic_session_id": "chat-world"}}
+    with TestClient(dynamic_app().app) as client:
+        assert sitrep(client, world) == EMPTY_BATCH
+        chat = "/api/dashboard/games/primary/chat"
+        response = post(client, chat, body)
+        assert response.status_code == 200, response.text
+        assert response.json()["queued"] is True
+        assert post(client, chat, body).json()["queued"] is False
+        draft, = snapshot(client)["drafts"]
+        assert draft["node"]["kind"] == "hold_zone" and draft["node"]["title"].startswith("Chaos")
+        assert draft["delivery"]["state"] == "queued"
+        sync = sitrep(client, world)["dynamic_world_sync"]
+        assert sync["node_id"] == draft["node_id"]
+        applied = report("arland", "chat-world", revision=sync["revision"],
+                         nodes=[node_report(draft, "active", 25)], ack=receipt(sync))
+        sitrep(client, applied)
+        assert snapshot(client)["drafts"][0]["runtime"]["state"] == "active"
+
+
 def test_maps_and_author_routes_are_admin_only(dynamic_app):
     with TestClient(dynamic_app().app) as client:
         for path in (REGISTRY, CONTENT, CONTENT + "/secrets"):

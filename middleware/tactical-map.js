@@ -178,8 +178,9 @@
       "receipts", "menu"].map(name => [name, byId("tm-" + name)]));
 
     let selection = {keys: [], primary: ""};
-    let scope = null, generation = 0;
+    let scope = null, generation = 0, viewGeneration = 0;
     let gesture = null, menu = null, draft = null;
+    let cancelledPointer, overlayFrame;
     let areaMode = false, picking = false;
     let notifying = false, needsNotify = false, handledPointerAt = -Infinity;
     let receiptSignature = "";
@@ -220,14 +221,24 @@
       while (memory.size > MAX_MEMORY) memory.delete(memory.keys().next().value);
     }
 
-    function cancelGesture() {
+    function cancelGesture(completed = false) {
       if (!gesture) return false;
       const {id} = gesture;
+      if (!completed) cancelledPointer = id;
       gesture = null;
       svg.dataset.drag = "false";
       if (svg.hasPointerCapture?.(id)) svg.releasePointerCapture(id);
       drawOverlay();
       return true;
+    }
+
+    function scheduleOverlay() {
+      if (!view.requestAnimationFrame) return drawOverlay();
+      if (overlayFrame !== undefined) return;
+      overlayFrame = view.requestAnimationFrame(() => {
+        overlayFrame = undefined;
+        drawOverlay();
+      });
     }
 
     function closeMenu(restoreFocus = false) {
@@ -268,6 +279,7 @@
       const state = stateNow();
       const next = scopeKey(state);
       if (next !== scope) {
+        viewGeneration++;
         const previous = scope === null ? null : JSON.parse(scope);
         const carried = selection;
         remember();
@@ -478,6 +490,7 @@
     }
 
     function reset() {
+      viewGeneration++;
       const state = stateNow();
       // Reset with the same game still on screen means its match data was cleared.
       const sameGame = Boolean(state.gameId) && scope !== null && JSON.parse(scope)[0] === state.gameId;
@@ -613,6 +626,7 @@
       if (gesture && gesture.id !== event.pointerId) return void cancelGesture();
       handledPointerAt = -Infinity;
       if (!state.ready || event.button !== 0) return;
+      cancelledPointer = undefined;
       const start = pointAt(event.clientX, event.clientY);
       gesture = {id: event.pointerId, scope, key: keyAt(event), mods: modifiers(event), start, point: start,
         clientX: event.clientX, clientY: event.clientY, startX: event.clientX, startY: event.clientY,
@@ -652,7 +666,7 @@
       }
       gesture.point = point;
       if (gesture.type === "pan") panBy(event.clientX - gesture.clientX, event.clientY - gesture.clientY);
-      else drawOverlay();
+      else scheduleOverlay();
       gesture.clientX = event.clientX;
       gesture.clientY = event.clientY;
     });
@@ -660,10 +674,15 @@
     svg.addEventListener("pointerup", event => {
       const state = sync();
       if (needsNotify) notify();
+      if (cancelledPointer === event.pointerId) {
+        cancelledPointer = undefined;
+        handledPointerAt = now();
+        return;
+      }
       if (!gesture || gesture.id !== event.pointerId) return;
       const done = gesture;
       handledPointerAt = now();
-      cancelGesture();
+      cancelGesture(true);
       if (!state.ready || done.scope !== scope) return;
       const point = pointAt(event.clientX, event.clientY);
       if (!done.dragging) return activate(state, done.key, point, done.mods);
@@ -682,7 +701,13 @@
     }
     // Releases that never reach the map must not leave a gesture armed.
     for (const type of ["pointerup", "pointercancel"]) {
-      view.addEventListener(type, event => { if (gesture?.id === event.pointerId) cancelGesture(); });
+      view.addEventListener(type, event => {
+        if (gesture?.id === event.pointerId) cancelGesture();
+        if (cancelledPointer === event.pointerId) {
+          cancelledPointer = undefined;
+          handledPointerAt = now();
+        }
+      });
     }
     view.addEventListener("blur", () => { cancelGesture(); closeMenu(); });
     view.addEventListener("resize", () => closeMenu());
@@ -858,7 +883,8 @@
         return say("The order changed since you reviewed it. Check it and confirm again.", true);
       }
       const gameId = state.gameId;
-      const issued = {scope, generation, epoch: epochs.get(gameId) || 0, game: state.gameName || gameId};
+      const issued = {scope, generation, viewGeneration, selection: JSON.stringify(selection.keys),
+        epoch: epochs.get(gameId) || 0, game: state.gameName || gameId};
       const forgotten = () => issued.generation !== generation || issued.epoch !== (epochs.get(gameId) || 0);
       const payload = plan.payload;
       const kept = {order: payload.order, destination: {x: payload.x, z: payload.z}};
@@ -888,7 +914,9 @@
         return refresh();
       }
       sync();
-      if (failure && !draft) openDraft({...kept, focus: false});
+      if (failure && !draft && issued.viewGeneration === viewGeneration && issued.selection === JSON.stringify(selection.keys)) {
+        openDraft({...kept, focus: false});
+      }
       say(message, Boolean(failure));
       renderPanel();
       drawOverlay();

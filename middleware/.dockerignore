@@ -25,5 +25,10 @@
 !dashboard-author.html
 !dashboard-author.css
 !dashboard-author.js
+!dashboard-director.html
+!dashboard-director.js
 !intel_orders.py
 !terrain_maps.py
+!director_choice.py
+!match_director.py
+!operator_chat_actions.py

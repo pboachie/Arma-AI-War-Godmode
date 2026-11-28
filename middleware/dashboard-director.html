@@ -1,0 +1,62 @@
+<section class="panel stack" aria-labelledby="director-heading">
+  <div class="bar"><h2 id="director-heading">Match Director</h2><span id="director-current-mode" class="pill">Mode unavailable</span></div>
+  <p id="director-target" class="meta"></p>
+  <p id="director-context" class="meta">Waiting for the Director view.</p>
+  <form id="director-mode-form" class="stack director-controls">
+    <label for="director-mode">Director mode</label>
+    <select id="director-mode" aria-describedby="director-mode-help">
+      <option value="off">Off</option>
+      <option value="observe">Observe</option>
+      <option value="assist">Assist</option>
+      <option value="auto">Auto</option>
+    </select>
+    <p id="director-mode-help" class="meta"></p>
+    <div class="actions">
+      <button type="submit" id="director-set-mode" class="primary" disabled>Save mode</button>
+      <button type="button" id="director-pause" disabled>Pause Director</button>
+    </div>
+  </form>
+  <p class="meta">Pause switches to Off. Active content, stock Conflict and manual tools continue.</p>
+  <p id="director-status" class="status" role="status"></p>
+</section>
+<div id="director-live" class="side-pane" hidden>
+  <section class="panel stack" aria-labelledby="director-pacing-heading">
+    <h2 id="director-pacing-heading">Game budget &amp; sector pacing</h2>
+    <dl class="director-facts tabular">
+      <dt>AI groups in use</dt><dd id="director-budget-groups">—</dd>
+      <dt>Assignments in use</dt><dd id="director-budget-assignments">—</dd>
+      <dt>Game server FPS</dt><dd id="director-budget-fps">—</dd>
+    </dl>
+    <p id="director-sectors-empty" class="meta">No public sectors reported.</p>
+    <ul id="director-sectors" class="scroll-list"></ul>
+    <p id="director-progress-heading" class="meta" hidden>Public objectives · game-reported progress</p>
+    <ul id="director-progress" class="scroll-list" aria-labelledby="director-progress-heading" hidden></ul>
+    <p class="meta">Toggle the Director layer above the map to show public centers and reported progress.</p>
+  </section>
+  <section class="panel stack" aria-labelledby="director-proposals-heading">
+    <h2 id="director-proposals-heading" tabindex="-1">Proposals</h2>
+    <p class="meta">In Assist, approve a current suggestion to queue it. A game receipt is needed to mark it applied.</p>
+    <p id="director-proposals-empty" class="meta">No public proposals reported.</p>
+    <ul id="director-proposals" class="scroll-list event-cards"></ul>
+  </section>
+  <section class="panel stack" aria-labelledby="director-groups-heading">
+    <h2 id="director-groups-heading">Group control</h2>
+    <p class="meta">Reserve a reported group for manual control. Release retires Director-owned behavior or reservation only.</p>
+    <form id="director-group-form" class="stack director-controls">
+      <label for="director-group">Game-reported group</label>
+      <select id="director-group" aria-describedby="director-group-detail" disabled><option value="">Select a group</option></select>
+      <p id="director-group-detail" class="meta tabular"></p>
+      <label for="director-ttl">Reservation time (15–600 seconds)</label>
+      <input id="director-ttl" type="number" min="15" max="600" step="1" value="120" required disabled>
+      <div class="actions">
+        <button id="director-reserve" type="submit" class="primary" disabled>Queue reserve</button>
+        <button id="director-release" type="button" disabled>Queue release</button>
+      </div>
+    </form>
+  </section>
+  <section class="panel stack" aria-labelledby="director-log-heading">
+    <h2 id="director-log-heading">Decision log</h2>
+    <p id="director-log-empty" class="meta">No public decisions reported for this match.</p>
+    <ul id="director-log" class="scroll-list event-cards"></ul>
+  </section>
+</div>

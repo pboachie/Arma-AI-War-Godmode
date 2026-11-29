@@ -2,7 +2,7 @@
 
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -27,6 +27,27 @@ class NativeAITrack(BaseModel):
     side: Literal["friendly", "enemy"]
     faction: Literal["US", "USSR", "FIA"]
     position: list[float] = Field(min_length=3, max_length=3)
+
+
+class CoreMapIntel(BaseModel):
+    """Read-only report scope for the two supported explicit Core missions."""
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    version: Literal[1]
+    session_id: str = Field(pattern=r"^core_[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$")
+    terrain_id: Literal["everon"]
+    scenario_id: Literal["ai_war_everon", "relay_rush"]
+    bounds: list[float] = Field(min_length=4, max_length=4)
+    tracks: list[NativeAITrack] = Field(max_length=MAX_NATIVE_AI_TRACKS)
+
+    @field_validator("bounds")
+    @classmethod
+    def _registered_extent(cls, value: list[float]) -> list[float]:
+        if any(abs(actual - expected) > 0.5 for actual, expected in zip(value, TERRAINS["everon"].extent)):
+            raise ValueError("Bounds do not match the registered Everon map")
+        return value
+
+    def map_scope(self) -> dict:
+        return {"session_id": self.session_id, "terrain_id": self.terrain_id, "calibrated": True}
 
 
 class _OrderTarget(BaseModel):
@@ -63,6 +84,10 @@ class IntelOrders:
         self._report: DynamicWorldReport | None = None
         self._seen = 0.0
         self._native_ai_tracks: list[dict] | None = None
+        self._native_live: dict | None = None
+        self._native_seen = 0.0
+        self._last_native_session: str | None = None
+        self._retired_native_sessions: deque[str] = deque(maxlen=16)
         self._groups: set[str] = set()
         self._orders: OrderedDict[str, dict] = OrderedDict()
 
@@ -76,27 +101,48 @@ class IntelOrders:
             if row["state"] == "queued" and (row["scope"] != scope or now >= row["expires_at"]):
                 row["state"] = "stale"
 
+    @staticmethod
+    def _bounded_tracks(terrain: str, tracks: list[NativeAITrack]) -> list[dict]:
+        min_x, min_z, max_x, max_z = TERRAINS[terrain].extent
+        bounded = {}
+        for track in tracks:
+            x, _, z = track.position
+            if min_x <= x <= max_x and min_z <= z <= max_z and (x != 0 or z != 0):
+                bounded.setdefault(track.track_id, track.model_dump())
+        return list(bounded.values())
+
     def observe(self, report: DynamicWorldReport | None, state: dict,
-                native_ai_tracks: list[NativeAITrack] | None = None):
+                native_ai_tracks: list[NativeAITrack] | None = None, *,
+                core_map_intel: CoreMapIntel | None = None):
         previous_scope = self._scope(self._recent())
         self._report = report if report and report.calibrated else None
         self._groups = set()
         self._native_ai_tracks = None
+        self._native_live = None
         scope = self._scope(self._report)
         # A late report must not revive a queue whose live telemetry had lapsed,
         # even if no dashboard polled during the gap.
         self._expire(scope if scope == previous_scope else None)
         if self._report is None:
+            # This capability cannot make squads, authoring, or Director controls
+            # live. Only a calibrated Dynamic World report can open writes.
+            if report is None and core_map_intel is not None:
+                ident = core_map_intel.session_id
+                if ident in self._retired_native_sessions:
+                    return
+                if self._last_native_session and ident != self._last_native_session:
+                    self._retired_native_sessions.append(self._last_native_session)
+                self._last_native_session = ident
+                self._native_live = core_map_intel.map_scope()
+                self._native_seen = self._clock()
+                self._native_ai_tracks = self._bounded_tracks(core_map_intel.terrain_id, core_map_intel.tracks)
             return
+        if self._last_native_session:
+            self._retired_native_sessions.append(self._last_native_session)
+            self._last_native_session = None
         self._seen = self._clock()
         if native_ai_tracks is not None:
-            min_x, min_z, max_x, max_z = TERRAINS[self._report.terrain_id].extent
-            bounded = {}
-            for track in native_ai_tracks:
-                x, _, z = track.position
-                if min_x <= x <= max_x and min_z <= z <= max_z and (x != 0 or z != 0):
-                    bounded.setdefault(track.track_id, track.model_dump())
-            self._native_ai_tracks = list(bounded.values())
+            self._native_ai_tracks = self._bounded_tracks(self._report.terrain_id, native_ai_tracks)
         # The two sets come from Core's SquadManager. On Conflict, VehicleManager
         # entries are appended to enemy_units with unit_type=vehicle, not squads.
         for unit in state.get("friendly_units", []) + state.get("enemy_units", []):
@@ -108,6 +154,9 @@ class IntelOrders:
     def reset(self):
         self._report = None
         self._native_ai_tracks = None
+        self._native_live = None
+        self._last_native_session = None
+        self._retired_native_sessions.clear()
         self._groups.clear()
         self._orders.clear()
 
@@ -197,9 +246,12 @@ class IntelOrders:
         live = self._recent()
         scope = self._scope(live)
         self._expire(scope)
+        native_live = self._native_live if self._clock() - self._native_seen < LIVE_SECONDS else None
         return {
             "live": {"session_id": live.session_id, "terrain_id": live.terrain_id,
                      "groups": sorted(self._groups), "orders": ORDER_TYPES} if live else None,
             "orders": [self._public(row) for row in list(self._orders.values())[-12:][::-1]],
-            **({"native_ai_tracks": self._native_ai_tracks} if live and self._native_ai_tracks is not None else {}),
+            **({"native_live": native_live} if native_live else {}),
+            **({"native_ai_tracks": self._native_ai_tracks}
+               if (live or native_live) and self._native_ai_tracks is not None else {}),
         }

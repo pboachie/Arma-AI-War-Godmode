@@ -244,6 +244,52 @@ def test_opt_in_replay_rotates_and_bounds_reports(runtime, monkeypatch):
         assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in replays + reports)
 
 
+@pytest.mark.parametrize("selector", [
+    "{1234567890ABCDEF}Prefabs/Vehicles/Example Rover.et",
+    "Example_Rover",
+    "prefab:{1234567890ABCDEF}Prefabs/Vehicles/Example Rover.et",
+    "catalog:Example_Rover",
+])
+def test_operator_vehicle_selector_survives_full_game_master_reply(runtime, selector):
+    module = runtime()
+    command = {"command_type": "spawn_vehicle", "parameters": selector,
+               "target_position": "4800,0,4200"}
+    body = {"commands": [command]}
+    assert module._validate_command_batch(body)["commands"] == []
+    with TestClient(module.app) as client:
+        assert client.post("/api/manual-command", headers=GAME_HEADER, json=body).status_code == 401
+        response = client.post("/api/manual-command", headers=ADMIN_HEADER, json=body)
+        assert response.json() == {"status": "queued", "command_count": 1}
+        sitrep = {"mission_id": "vehicle-selector-test", "player_count": 0}
+        first = client.post("/api/game-master", headers=GAME_HEADER, json=sitrep)
+        second = client.post("/api/game-master", headers=GAME_HEADER, json=sitrep)
+        assert first.status_code == 200 and len(first.json()["commands"]) == 1
+        delivered = first.json()["commands"][0]
+        assert {key: delivered[key] for key in command} == command
+        assert second.status_code == 200 and second.json()["commands"] == []
+
+
+def test_operator_vehicle_selector_rejects_invalid_resources_without_stock_fallback(runtime):
+    module = runtime()
+    rejected = [
+        "catalog:", "catalog:Vehicles/Example", "catalog:" + "R" * 129,
+        "Prefabs/Vehicles/Example.et", "{1234567890ABCDEF}Prefabs/../Example.et",
+        "prefab:Prefabs/Vehicles/Example.et", "prefab:{1234}Prefabs/Example.et",
+        "prefab:{1234567890ABCDEF}Prefabs/../Example.et",
+        "prefab:{1234567890ABCDEF}/absolute/Example.et",
+        "prefab:{1234567890ABCDEF}Prefabs//Example.et",
+        "prefab:{1234567890ABCDEF}Prefabs/Example.conf",
+        "prefab:{1234567890ABCDEF}Prefabs/" + "R" * 256 + ".et",
+    ]
+    payload = {"commands": [{"command_type": "spawn_vehicle", "parameters": value}
+                            for value in [*rejected, "type=UAZ469"]]}
+    with TestClient(module.app) as client:
+        queued = client.post("/api/manual-command", headers=ADMIN_HEADER, json=payload)
+        assert queued.json() == {"status": "queued", "command_count": 1}
+        reply = client.get("/api/pending-commands", headers=GAME_HEADER)
+        assert [c["parameters"] for c in reply.json()["commands"]] == ["uaz469"]
+
+
 def test_replay_write_failure_does_not_break_game_bridge(runtime):
     module = runtime(record_replays=True)
     module._STATE_DIR.mkdir()

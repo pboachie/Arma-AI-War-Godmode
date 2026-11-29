@@ -164,7 +164,7 @@
    * host.queueOrders(payload) -> Promise<{orders}>, host.refreshOrders() -> Promise
    */
   function mount(host) {
-    const {svg, getState, pointAt, panBy, setPosition, scheduleDraw, onSelection, onAuthorPoint,
+    const {svg, getState, pointAt, panBy, setPosition, scheduleDraw, onSelection, onAuthorPoint, onAssetPoint,
       queueOrders, refreshOrders} = host;
     const doc = svg.ownerDocument;
     const view = doc.defaultView;
@@ -598,6 +598,7 @@
     }
 
     function activate(state, key, point, mods) {
+      if (!mods.toggle && !mods.add && onAssetPoint?.(point)) return;
       if (picking) {
         const track = key ? trackFor(state, key) : null;
         const destination = toWorld(track || point, state.span);

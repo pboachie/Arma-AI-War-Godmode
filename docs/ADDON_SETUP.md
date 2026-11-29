@@ -89,7 +89,7 @@ For a third-party listener, return the command in the normal game-facing batch. 
 }
 ```
 
-Replace the example resource name and position with ones from your match. Core checks that the resource is loaded and has a vehicle root before instantiating it. Dynamically resolved vehicles use the existing vehicle cap and spawn without crew. Missing, ambiguous, or non-vehicle resources do not fall back to a vanilla vehicle. Check for `Applied vehicle prefab` in the dedicated server log. A middleware `queued` response does not prove the game spawned it. This resolver does not place props, squads, or GameMode components, and does not add spawning to modes that intentionally don't accept `spawn_vehicle`, such as Relay Rush.
+Replace the example resource name and position with ones from your match. Core checks that the resource is loaded and has a vehicle root before instantiating it. Dynamically resolved vehicles use the existing vehicle cap and spawn without crew. Missing, ambiguous, or non-vehicle resources do not fall back to a vanilla vehicle. Check for `Applied vehicle prefab` in the dedicated server log. A middleware `queued` response does not prove the game spawned it. This command resolves vehicles only. For vehicles, units, squads, or objects exposed by the game, use the [Assets dashboard](DASHBOARD.md#place-an-asset-from-the-running-game) with a library-compatible Core and middleware. A library-compatible Core also handles this command on Relay Rush.
 
 ## Verify the connection
 

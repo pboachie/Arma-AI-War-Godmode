@@ -474,6 +474,83 @@ async function main() {
     assert.equal(arlandCheck.selectedGame, "arland");
     assert.equal(arlandCheck.unlockHidden, true);
     assert.match(arlandCheck.objectives, /Capture Arleville/);
+
+    // The selected peer supplies the catalog and is the only one to receive the placement.
+    const assetInstance = "arland-browser-catalog-01";
+    const assetGamePost = (route, body) => fetch(peerOrigin + route, {
+      method: "POST", headers: {"X-API-Key": PEER_GAME, "Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    const assetReport = await assetGamePost("/api/game-master?pickup_id=" + assetInstance + "&placeables_v1=1", peerReport);
+    assert.equal((await assetReport.json()).placeables_v1, true);
+    const baseAssetFrame = {instance: assetInstance, map_id: "arland", world: "Worlds/MP/MP_Arland/MP_Arland.ent",
+      bounds: [0, 0, 4096, 4096], total: 2};
+    const syncAssets = async extra => {
+      const response = await assetGamePost("/api/game-master/placeables", {...baseAssetFrame, ...extra});
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    assert.equal((await syncAssets({offset: 0, entries: [
+      {name: "Addon Courier Van", kind: "vehicle", source: "Test faction", resource: "{0000000000000001}Prefabs/Test Van.et"},
+      {name: "Editor GameMode Fixture", kind: "component", source: "Active GameMode", resource: ""},
+    ]})).next_offset, -1);
+    await cdp.eval("document.querySelector('[data-side-view=assets]').click()");
+    await cdp.waitUntil("document.querySelector('#asset-results').textContent.includes('Addon Courier Van')", "peer catalog loaded in sidebar");
+    const assetDrop = await cdp.eval("(" + (() => {
+      const button = document.querySelector("#asset-results [data-asset-id='0']");
+      const svg = document.getElementById("battle-map");
+      const bounds = svg.getBoundingClientRect();
+      const dataTransfer = new DataTransfer();
+      button.dispatchEvent(new DragEvent("dragstart", {bubbles: true, cancelable: true, dataTransfer}));
+      const point = {bubbles: true, cancelable: true, dataTransfer, clientX: bounds.left + bounds.width / 2,
+        clientY: bounds.top + bounds.height / 2};
+      svg.dispatchEvent(new DragEvent("dragover", point));
+      svg.dispatchEvent(new DragEvent("drop", point));
+      return {east: Number(document.getElementById("asset-east").value),
+        north: Number(document.getElementById("asset-north").value),
+        disabled: document.getElementById("asset-submit").disabled};
+    }).toString() + ")()");
+    assert.equal(assetDrop.disabled, false, JSON.stringify(assetDrop));
+    assert.ok(assetDrop.east > 0 && assetDrop.east < 4096 && assetDrop.north > 0 && assetDrop.north < 4096);
+    assert.deepEqual(await syncAssets({offset: -1}), {next_offset: -1}, "Drop previews, but does not write");
+    await cdp.eval("document.getElementById('asset-placement').requestSubmit()");
+    await cdp.waitUntil("document.getElementById('asset-status').textContent.includes('queued')", "game-scoped placement queued");
+    const claimed = await syncAssets({offset: -1});
+    assert.ok(claimed.request_id);
+    assert.equal(claimed.asset_id, 0);
+    assert.equal(claimed.x, assetDrop.east);
+    assert.equal(claimed.z, assetDrop.north);
+    await syncAssets({offset: -1, results: [{request_id: claimed.request_id, status: "placed"}]});
+    await cdp.waitUntil("document.getElementById('asset-history').textContent.includes('Placed · Addon Courier Van')", "real browser displays engine receipt");
+    const hubAssets = await fetch(hubOrigin + "/api/dashboard/placeables/search", {
+      method: "POST", headers: {"X-API-Key": HUB_ADMIN, "Content-Type": "application/json"}, body: "{}",
+    });
+    assert.deepEqual((await hubAssets.json()).placements, [], "peer action never reached the hub's game");
+    await cdp.eval("document.querySelector('#asset-results [data-asset-id=\"1\"]').click()");
+    assert.equal(await cdp.eval("document.getElementById('asset-placement').hidden"), true);
+    await cdp.eval("document.querySelector('[data-side-view=situation]').click()");
+
+    if (process.argv.includes("--assets-only")) {
+      await syncAssets({offset: -1});
+      await cdp.send("Emulation.setDeviceMetricsOverride", {width: 360, height: 740, deviceScaleFactor: 1, mobile: true});
+      await cdp.send("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 1});
+      await cdp.eval("document.querySelector('[data-mobile-view=assets]').click()");
+      await cdp.waitUntil("!document.getElementById('view-assets').hidden && document.querySelector('#asset-results [data-asset-id=\"0\"]')", "mobile asset library");
+      await cdp.eval("document.querySelector('#asset-results [data-asset-id=\"0\"]').click(); document.getElementById('battle-map').scrollIntoView({block:'center'});");
+      const tap = await cdp.eval("(() => {const b=document.getElementById('battle-map').getBoundingClientRect(); return [b.left+b.width/2,b.top+b.height/2]})()");
+      await touch(cdp, "touchStart", tap);
+      await touch(cdp, "touchEnd");
+      assert.equal(await cdp.eval("document.getElementById('asset-submit').disabled"), false, "A touch should choose a position");
+      assert.equal(await cdp.eval("document.documentElement.scrollWidth > innerWidth"), false, "No horizontal overflow on the asset page");
+      assert.deepEqual(await syncAssets({offset: -1}), {next_offset: -1}, "Touch also previews without placing");
+      await cdp.eval("document.getElementById('asset-cancel').click()");
+      assert.equal(await cdp.eval("document.getElementById('asset-placement').hidden"), true);
+      assert.deepEqual(pageErrors, [], "The asset flow must not cause browser exceptions");
+      assert.deepEqual(consoleErrors, [], "The asset flow must not cause console errors");
+      console.log("PASS: Fleet-scoped asset drag, preview, placement, and game receipt");
+      return;
+    }
+
     await cdp.waitUntil("document.getElementById('place-layer').textContent.includes('Signal Hill')", "Arland registry landmarks");
     await cdp.eval("document.getElementById('map-appearance').value = 'muted'; document.getElementById('map-appearance').dispatchEvent(new Event('change'))");
     assert.equal(await cdp.eval("document.getElementById('basemap').hasAttribute('filter')"), false);

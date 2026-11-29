@@ -7,7 +7,7 @@
   const VALID_GROUP_ID = /^[a-zA-Z0-9_.:-]{1,64}$/;
   const MAP_PROFILES_PATH = "/api/dashboard/maps";
   const FIELD_READS = new Set(["content", "secrets", "intel", "director"]);
-  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders", "director-action"]);
+  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders", "director-action", "placeables-search", "placeables-place"]);
   const DIAGNOSTIC_VIEWS = new Set([
     "game", "commands", "tactical", "plan", "campaign", "health", "stats", "metrics",
     "server", "serverMetrics", "rcon", "behavior", "logs", "agents", "replays", "reports",
@@ -333,7 +333,7 @@
   let activeTerrain = terrainConfigFor(null, "auto", defaultTerrainHint);
   const mapBlobUrls = new Map();
   const mapProfiles = new Map();
-  let mapReady = false, tactics, author, director;
+  let mapReady = false, tactics, author, director, assetLibrary;
   let activeSideView = "situation", activeMobileView = "map";
   let transcriptsByGame = new Map();
   let camera = {x: WORLD / 2, y: WORLD / 2, span: WORLD};
@@ -359,6 +359,7 @@
     && a.grid_step_m === b.grid_step_m;
   const authorVisible = () => Boolean(session?.unlocked && !byId("view-author").hidden);
   const directorVisible = () => Boolean(session?.unlocked && !byId("view-director").hidden);
+  const assetsVisible = () => Boolean(session?.unlocked && !byId("view-assets").hidden);
 
   function mapMismatch() {
     const expected = displayTerrainId() || currentGame()?.terrain?.id;
@@ -577,6 +578,7 @@
       situation: byId("view-situation"),
       operations: byId("view-operations"),
       author: byId("view-author"),
+      assets: byId("view-assets"),
       director: byId("view-director"),
       controls: byId("view-controls"),
       chat: byId("view-chat"),
@@ -584,7 +586,7 @@
     };
     mapCol.parentElement.dataset.mobileView = isNarrow ? activeMobileView : "";
     if (isNarrow) {
-      mapCol.classList.toggle("mobile-hidden", !["map", "author"].includes(activeMobileView));
+      mapCol.classList.toggle("mobile-hidden", !["map", "author", "assets"].includes(activeMobileView));
       sideCol.classList.toggle("mobile-hidden", activeMobileView === "map");
       for (const [name, el] of Object.entries(panes)) {
         if (activeMobileView === "controls") {
@@ -608,6 +610,7 @@
     }
     author?.sync();
     if (!hadDirector && directorVisible()) void director?.refresh();
+    assetLibrary?.sync();
     tactics?.refresh();
     if (!mapCol.classList.contains("mobile-hidden")) scheduleDraw();
   }
@@ -951,6 +954,7 @@
       drawMarkers();
       tactics?.drawOverlay();
       author?.draw();
+      assetLibrary?.draw();
       director?.draw();
     });
   }
@@ -1880,6 +1884,10 @@
       scheduleDraw();
     },
   });
+  assetLibrary = globalThis.AIWarPlacementLibrary.mount({
+    svg, pointAt, scheduleDraw, request: requestField,
+    getState: () => ({...mapContext(), visible: assetsVisible(), configured: Boolean(currentGame()?.configured)}),
+  });
   tactics = globalThis.AIWarTacticalMap.mount({
     svg, getState: tacticalState, pointAt, setPosition: setMapPosition, scheduleDraw,
     panBy: (dx, dy) => {
@@ -1889,6 +1897,7 @@
     },
     onSelection: key => chooseTrack(key),
     onAuthorPoint: point => author.place(point),
+    onAssetPoint: point => assetLibrary.pick(point),
     queueOrders: queueMapOrders,
     refreshOrders: refreshIntel,
   });
@@ -1908,6 +1917,10 @@
   }, {passive: false});
   svg.addEventListener("keydown", event => {
     if (!mapReady || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Enter" && event.target === svg && assetLibrary?.pick({x: camera.x, y: camera.y})) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === "Enter" && event.target === svg && authorVisible()) {
       if (author.place({x: camera.x, y: camera.y})) event.preventDefault();
       return;

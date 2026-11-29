@@ -53,6 +53,7 @@ from side_operations import (
 from tactical_objectives import generate_tactical_objectives as _tac_obj_impl
 from tactical_objectives import inject_tactical_intel as _tac_intel_impl
 from terrain_maps import TERRAINS
+from placeables import CatalogFrame, LibraryQuery, PlaceableLibrary, PlacementError, PlacementRequest
 
 # Load .env file if present (before any os.getenv calls)
 try:
@@ -3945,6 +3946,7 @@ _summary_jobs: set[asyncio.Task] = set()
 _side_operations = SideOperationLoop()
 _dynamic_world = DynamicWorld(_STATE_DIR / "dynamic_world_state" / "drafts.json", _read_state_json, _write_state_json)
 _intel_orders = IntelOrders()
+_placeables = PlaceableLibrary()
 _director = MatchDirector(model_deadline_s=float(os.getenv("GODMODE_DIRECTOR_MODEL_DEADLINE_S", "2")))
 _director_start_mode = os.getenv("GODMODE_DIRECTOR_START_MODE", "off").strip().lower()
 if _director_start_mode not in {"off", "observe", "assist", "auto"}:
@@ -7674,11 +7676,13 @@ _DASHBOARD_FRAGMENTS = (
     ("<!-- GODMODE_TACTICAL_MAP_CONTROLS -->", "tactical-map.html"),
     ("<!-- GODMODE_DASHBOARD_AUTHOR_PANEL -->", "dashboard-author.html"),
     ("<!-- GODMODE_DASHBOARD_DIRECTOR_PANEL -->", "dashboard-director.html"),
+    ("<!-- GODMODE_DASHBOARD_PLACEABLES_PANEL -->", "dashboard-placeables.html"),
     ("/* GODMODE_TACTICAL_MAP_CSS */", "tactical-map.css"),
     ("/* GODMODE_DASHBOARD_AUTHOR_CSS */", "dashboard-author.css"),
+    ("/* GODMODE_DASHBOARD_PLACEABLES_CSS */", "dashboard-placeables.css"),
 )
 # One inline script: the dashboard entry point runs after the modules it uses.
-_DASHBOARD_SCRIPTS = ("tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard.js")
+_DASHBOARD_SCRIPTS = ("tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard-placeables.js", "dashboard.js")
 
 
 def _dashboard_asset(name: str) -> str:
@@ -8234,6 +8238,49 @@ async def _read_bounded_json_body(request: Request, limit_bytes: int, label: str
     return bytes(raw)
 
 
+async def _placeable_payload(request: Request, model, limit: int):
+    try:
+        async with asyncio.timeout(6):
+            raw = await _read_bounded_json_body(request, limit, "Asset library")
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail="Asset library request timed out") from None
+    try:
+        return model.model_validate_json(raw)
+    except (ValidationError, RecursionError):
+        raise HTTPException(status_code=422, detail="Invalid asset library request") from None
+
+
+def _placeable_call(fn, *args):
+    try:
+        return fn(*args)
+    except PlacementError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+
+
+@app.post("/api/game-master/placeables", include_in_schema=False)
+async def game_master_placeables(request: Request):
+    frame = await _placeable_payload(request, CatalogFrame, 64 * 1024)
+    async with _state_lock:
+        if _resetting:
+            raise HTTPException(status_code=409, detail="The selected game is resetting")
+        return _placeable_call(_placeables.sync, frame)
+
+
+@app.post("/api/dashboard/placeables/search", include_in_schema=False)
+async def dashboard_placeables_search(request: Request):
+    query = await _placeable_payload(request, LibraryQuery, 2048)
+    return _placeables.search(query)
+
+
+@app.post("/api/dashboard/placeables/place", include_in_schema=False)
+async def dashboard_placeables_place(request: Request):
+    placement = await _placeable_payload(request, PlacementRequest, 2048)
+    async with _state_lock:
+        if _resetting:
+            raise HTTPException(status_code=409, detail="The selected game is resetting")
+        return _placeable_call(_placeables.queue, placement)
+
+
 _FIELD_READS = {
     "content": ("/api/dashboard/content", dashboard_content),
     "secrets": ("/api/dashboard/content/secrets", dashboard_content_secrets),
@@ -8248,6 +8295,8 @@ _FIELD_WRITES = {
     "order": ("/api/dashboard/intel/order", dashboard_intel_order),
     "orders": ("/api/dashboard/intel/orders", dashboard_intel_orders),
     "director-action": ("/api/dashboard/director/action", dashboard_director_action),
+    "placeables-search": ("/api/dashboard/placeables/search", dashboard_placeables_search),
+    "placeables-place": ("/api/dashboard/placeables/place", dashboard_placeables_place),
 }
 
 
@@ -8956,7 +9005,9 @@ async def game_master(request: Request):
             log.warning("Dynamic World storage unavailable; legacy game loop continues")
             content_sync = director_sync = None
         director_owns = write_mode and (known or advertised)
-        delivery = _observe_delivery(session_id, _pickup_id(request),
+        pickup_id = _pickup_id(request)
+        placeables_enabled = request.query_params.getlist("placeables_v1") == ["1"] and _placeables.announce(pickup_id)
+        delivery = _observe_delivery(session_id, pickup_id,
                                      llm_enabled and player_count > 0 and not director_owns)
         if director_owns and current and _background_llm_task and not _background_llm_task.done():
             _background_llm_task.cancel()
@@ -8971,6 +9022,8 @@ async def game_master(request: Request):
         return _game_command_batch(empty_response())
 
     def with_content(batch: dict) -> dict:
+        if placeables_enabled and not _resetting and epoch == _session_epoch and pickup_id == _placeables.instance:
+            batch = {**batch, "placeables_v1": True}
         if not _resetting and epoch == _session_epoch and _dynamic_world.is_current_report(report):
             orders = _intel_orders.take(report, blocked_groups)
             if orders:
@@ -9237,6 +9290,7 @@ async def _clear_session_state():
         _command_deliveries.clear()
         _dynamic_world.disconnect()
         _intel_orders.reset()
+        _placeables.clear()
         _director.reset()
     _session_histories.clear()
     _session_access_times.clear()

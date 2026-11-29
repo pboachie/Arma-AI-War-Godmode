@@ -1,0 +1,43 @@
+<div id="tm-tools" class="tm-tools" role="group" aria-label="Map selection and orders">
+  <p id="tm-summary" class="tm-summary tabular" role="status">No tracks selected</p>
+  <div class="tm-row">
+    <button id="tm-area" type="button" class="compact" aria-pressed="false" disabled>Select area</button>
+    <button id="tm-all" type="button" class="compact" disabled>Select visible</button>
+    <button id="tm-clear" type="button" class="compact" disabled>Clear selection</button>
+    <button id="tm-destination" type="button" class="compact" aria-pressed="false" aria-controls="tm-order" disabled>Set destination</button>
+  </div>
+  <p id="tm-hint" class="meta"></p>
+  <form id="tm-order" class="tm-order" aria-labelledby="tm-order-title" autocomplete="off" novalidate hidden>
+    <h3 id="tm-order-title">Order preview</h3>
+    <div class="tm-fields">
+      <label for="tm-kind">Order
+        <select id="tm-kind">
+          <option value="move">Move</option>
+          <option value="defend">Hold</option>
+          <option value="patrol">Patrol</option>
+        </select>
+      </label>
+      <label for="tm-x">East (m)
+        <input id="tm-x" type="number" inputmode="decimal" step="0.1" min="0">
+      </label>
+      <label for="tm-z">North (m)
+        <input id="tm-z" type="number" inputmode="decimal" step="0.1" min="0">
+      </label>
+    </div>
+    <div class="tm-row">
+      <button id="tm-pick" type="button" class="compact" aria-pressed="false">Pick on map</button>
+      <button id="tm-center" type="button" class="compact">Use map center</button>
+      <button id="tm-copy" type="button" class="compact">Copy coordinates</button>
+      <button id="tm-author" type="button" class="compact" hidden>Place author pin</button>
+    </div>
+    <p id="tm-review" class="tm-review" aria-live="polite"></p>
+    <p id="tm-problem" class="tm-problem" aria-live="polite"></p>
+    <div class="tm-row">
+      <button id="tm-confirm" type="submit" class="primary" aria-describedby="tm-review tm-problem" disabled>Confirm order</button>
+      <button id="tm-cancel" type="button">Cancel</button>
+    </div>
+  </form>
+  <p id="tm-status" class="status" role="status"></p>
+  <div id="tm-receipts" class="tm-receipts" role="group" aria-label="Order receipts"></div>
+  <div id="tm-menu" class="tm-menu" role="dialog" aria-label="Map actions" hidden></div>
+</div>

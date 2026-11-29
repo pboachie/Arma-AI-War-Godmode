@@ -12,6 +12,8 @@ from terrain_maps import TERRAINS
 
 
 MAX_DRAFTS = 24  # Per terrain. The addon separately caps live tasks.
+MAX_DIRECTOR_NODES = 2  # One durable branch cursor for each curated sector.
+DIRECTOR_ACK_SECONDS = 150
 MAX_REVISION = 2_147_483_647
 LIVE_SECONDS = 75
 
@@ -25,7 +27,8 @@ def _printable(value: str) -> str:
 _Id = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 _Session = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.-]+$")]
 _Terrain = Literal["everon", "arland"]
-_Kind = Literal["hold_zone", "hidden_discovery"]
+_AuthoredKind = Literal["hold_zone", "hidden_discovery"]
+_Kind = Literal["hold_zone", "hidden_discovery", "recovery"]
 _Faction = Literal["US", "USSR"]
 _Revision = Annotated[int, Field(ge=0, le=MAX_REVISION)]
 _Coordinate = Annotated[float, Field(ge=-100000, le=100000, allow_inf_nan=False)]
@@ -100,11 +103,17 @@ class NodeFields(_Data):
     duration_s: Annotated[int, Field(ge=2, le=300)]
     timeout_s: Annotated[int, Field(ge=30, le=3600)]
     faction: _Faction
+    delivery_x: _Coordinate | None = None
+    delivery_z: _Coordinate | None = None
 
     @model_validator(mode="after")
     def valid_timing(self):
         if not self.title.strip() or self.duration_s > self.timeout_s:
             raise ValueError("A title and a duration no longer than the time limit are required")
+        if (self.kind == "recovery" and (self.delivery_x is None or self.delivery_z is None)) or (
+            self.kind != "recovery" and (self.delivery_x is not None or self.delivery_z is not None)
+        ):
+            raise ValueError("Only recovery nodes require a delivery position")
         return self
 
 
@@ -113,6 +122,12 @@ class DraftSave(_Data):
     node_id: _Id | None = None
     draft_revision: _Revision = 0
     node: NodeFields
+
+    @model_validator(mode="after")
+    def authored_kind(self):
+        if self.node.kind == "recovery":
+            raise ValueError("Recovery is a negotiated Director objective")
+        return self
 
 
 class DraftAction(_Data):
@@ -125,7 +140,7 @@ class DraftAction(_Data):
 
 class DraftSuggestion(_Data):
     terrain_id: _Terrain
-    kind: _Kind
+    kind: _AuthoredKind
     faction: _Faction
     x: _Coordinate
     z: _Coordinate
@@ -152,12 +167,29 @@ class _Draft(_Data):
     delivery: _Delivery | None = None
 
 
+class DirectorNode(_Data):
+    sector_id: str = Field(pattern=r"^[a-z0-9_-]{1,24}$")
+    node: NodeFields
+    delivery: _Delivery
+    outcome: Literal["completed", "cancelled", "expired", "failed"] | None = None
+    review_after: float | None = Field(default=None, allow_inf_nan=False)
+    requires_auto: bool = False
+
+
 class _Saved(_Data):
     schema_version: Literal[1] = 1
     session_id: _Session | None = None
     terrain_id: _Terrain | None = None
     retired_sessions: list[_Session] = Field(default_factory=list, max_length=64)
     drafts: dict[_Id, _Draft] = Field(default_factory=dict, max_length=MAX_DRAFTS * len(TERRAINS))
+    director_nodes: dict[_Id, DirectorNode] = Field(default_factory=dict, max_length=MAX_DIRECTOR_NODES)
+    director_revision: _Revision = 0
+
+
+def hold_slot_available(population: int, occupied: list[NodeFields], unknown_active: int = 0) -> bool:
+    # Mirror the native dynamic-world hold limit, including on empty servers.
+    limit = 4 if population >= 28 else 3 if population >= 12 else 2 if population >= 4 else 1
+    return sum(node.kind == "hold_zone" for node in occupied) + unknown_active < limit
 
 
 class ContentError(Exception):
@@ -171,6 +203,11 @@ def _validate_location(terrain_id: _Terrain, node: NodeFields):
     r = node.radius_m
     if not (min_x + r <= node.x <= max_x - r and min_z + r <= node.z <= max_z - r):
         raise ContentError(422, "The whole zone must fit inside the selected terrain.")
+    if node.kind == "recovery" and not (
+        min_x + r <= node.delivery_x <= max_x - r and min_z + r <= node.delivery_z <= max_z - r
+        and (node.x - node.delivery_x) ** 2 + (node.z - node.delivery_z) ** 2 >= (2 * r) ** 2
+    ):
+        raise ContentError(422, "Recovery needs a distinct delivery zone inside the terrain.")
 
 
 def suggest_draft(data: DraftSuggestion) -> NodeFields:
@@ -247,12 +284,16 @@ class DynamicWorld:
                 "scenario_id": report.scenario_id, "calibrated": report.calibrated,
             },
             "drafts": [
-                {"node_id": node_id, **draft.model_dump(),
+                {"node_id": node_id, **self._draft_fields(draft),
                  "runtime": runtime.model_dump() if (runtime := self._node_state(node_id, draft.terrain_id)) else None}
                 for node_id, draft in data.drafts.items()
                 if include_secrets or draft.node.kind != "hidden_discovery"
             ],
         }
+
+    @staticmethod
+    def _draft_fields(draft: _Draft) -> dict:
+        return {**draft.model_dump(exclude={"node"}), "node": draft.node.model_dump(exclude_none=True)}
 
     def _draft(self, data: _Saved, node_id: str, terrain_id: _Terrain, revision: int) -> _Draft:
         draft = data.drafts.get(node_id)
@@ -293,7 +334,7 @@ class DynamicWorld:
                 raise ContentError(409, "This terrain's draft list is full. Delete an unused draft first.")
             draft = _Draft(terrain_id=change.terrain_id, draft_revision=1, node=change.node)
         self._commit(data.model_copy(update={"drafts": {**data.drafts, node_id: draft}}))
-        return {"node_id": node_id, **draft.model_dump()}
+        return {"node_id": node_id, **self._draft_fields(draft)}
 
     def act(self, change: DraftAction) -> dict:
         data = self._load()
@@ -334,26 +375,33 @@ class DynamicWorld:
             "activate": "queued", "cancel": "queued", "stage": "staged", "unstage": "draft", "delete": "deleted",
         }[change.action]}
 
-    def exchange(self, report: DynamicWorldReport | None) -> dict | None:
+    def observe(self, report: DynamicWorldReport | None, *, director_confirmed: bool = False) -> bool:
         if report is None:
             self.disconnect()
-            return None
+            return False
         data = self._load()
         if report.session_id in data.retired_sessions:
-            return None
+            return False
         if data.session_id == report.session_id and data.terrain_id != report.terrain_id:
-            return None
+            return False
+        if director_confirmed and data.session_id == report.session_id and report.revision < data.director_revision:
+            return False
         same_report_session = self._report and self._report.session_id == report.session_id
         if same_report_session and report.revision < self._report.revision:
-            return None
-        self._report, self._seen_at = report, self._clock()
+            return False
+        if (director_confirmed and same_report_session and report.revision == self._report.revision
+                and report.ack and self._report.ack and report.ack != self._report.ack):
+            return False
         drafts = dict(data.drafts)
         retired = data.retired_sessions
         if data.session_id and data.session_id != report.session_id:
             retired = (retired + [data.session_id])[-64:]
+        director_nodes = dict(data.director_nodes) if data.session_id == report.session_id else {}
         next_data = data.model_copy(update={"session_id": report.session_id, "terrain_id": report.terrain_id,
-                                            "retired_sessions": retired, "drafts": drafts})
-        sent = None
+                                            "retired_sessions": retired, "drafts": drafts,
+                                            "director_nodes": director_nodes,
+                                            "director_revision": report.revision if director_confirmed else
+                                            data.director_revision if data.session_id == report.session_id else 0})
         for node_id, draft in drafts.items():
             delivery = draft.delivery
             if not delivery or delivery.state not in _UNACKED:
@@ -361,18 +409,114 @@ class DynamicWorld:
             if delivery.session_id != report.session_id:
                 resolved = delivery.model_copy(update={"state": "stale", "reason": "match_changed"})
             elif delivery.state == "sent" and report.revision >= delivery.revision:
-                ack = report.ack
-                resolved = delivery.model_copy(update={"state": ack.status, "reason": ack.reason}) \
-                    if ack and ack.operation_id == delivery.operation_id and ack.revision == delivery.revision \
-                    else delivery.model_copy(update={"state": "stale", "reason": "ack_not_confirmed"})
+                resolved = self._resolve_delivery(delivery, report)
             else:
-                if delivery.state == "sent":
-                    sent = node_id
                 continue
             drafts[node_id] = draft.model_copy(update={"delivery": resolved})
-        if not report.calibrated or report.revision >= MAX_REVISION:
-            self._commit(next_data)
+        if report.calibrated and director_confirmed:
+            now = time.time()
+            nodes = {node.node_id: node for node in report.nodes}
+            for node_id, entry in director_nodes.items():
+                delivery = entry.delivery
+                review_after = entry.review_after
+                if delivery.state == "sent" and report.revision >= delivery.revision:
+                    # A delayed same-revision receipt can still arrive. Neither
+                    # the presence of a node nor a revision alone proves apply.
+                    if report.ack or report.revision > delivery.revision:
+                        delivery = self._resolve_delivery(delivery, report)
+                        if delivery.state == "applied":
+                            review_after = now + entry.node.timeout_s + DIRECTOR_ACK_SECONDS
+                runtime = nodes.get(node_id)
+                outcome = entry.outcome
+                if (outcome is None and delivery.state == "applied" and runtime
+                        and runtime.state not in _LIVE_STATES and report.revision >= delivery.revision):
+                    outcome = runtime.state
+                if not outcome and review_after is not None and now >= review_after:
+                    if delivery.state in _UNACKED or (delivery.state == "applied" and runtime is None):
+                        delivery = delivery.model_copy(update={"state": "stale", "reason": "no_current_game_confirmation"})
+                director_nodes[node_id] = entry.model_copy(update={"delivery": delivery, "outcome": outcome,
+                                                                  "review_after": review_after})
+        self._commit(next_data)
+        self._report, self._seen_at = report, self._clock()
+        return True
+
+    @staticmethod
+    def _resolve_delivery(delivery: _Delivery, report: DynamicWorldReport) -> _Delivery:
+        ack = report.ack
+        if ack and ack.operation_id == delivery.operation_id and ack.revision == delivery.revision:
+            return delivery.model_copy(update={"state": ack.status, "reason": ack.reason})
+        return delivery.model_copy(update={"state": "stale", "reason": "ack_not_confirmed"})
+
+    def director_nodes(self, report: DynamicWorldReport) -> dict[str, DirectorNode]:
+        return dict(self._load().director_nodes) if self.is_current_report(report) else {}
+
+    def operator_content(self, report: DynamicWorldReport) -> tuple[list[NodeFields], int, int]:
+        """Private scheduling input: known reservations, unknown live nodes, and unknown active nodes."""
+        if not self.is_current_report(report):
+            return [], 0, 0
+        data = self._load()
+        occupied = [draft.node for node_id, draft in data.drafts.items() if draft.terrain_id == report.terrain_id and (
+            self._running(node_id, draft) or self._unacked(draft)
+            or (draft.stage and draft.stage.after_session != report.session_id)
+        )]
+        unknown = unknown_active = 0
+        for node in report.nodes:
+            if node.state not in _LIVE_STATES or node.node_id in data.drafts:
+                continue
+            entry = data.director_nodes.get(node.node_id)
+            if entry is None:
+                unknown += 1
+                # Unresolved active nodes may be holds. Hidden nodes cannot be.
+                unknown_active += node.state == "active"
+            elif not entry.outcome and not self._director_running(entry):
+                # A late game snapshot can occupy a zone without proving that
+                # the missing receipt belonged to us or unlocking its branch.
+                occupied.append(entry.node)
+        return occupied, unknown, unknown_active
+
+    def operator_hold_available(self, population: int) -> bool:
+        """Check the same hold capacity as the automatic planner before opening a chat objective."""
+        report = self._recent()
+        if report is None or not report.calibrated:
+            return False
+        occupied, _, unknown_active = self.operator_content(report)
+        occupied.extend(entry.node for entry in self.director_nodes(report).values()
+                        if entry.delivery.session_id == report.session_id and self._director_running(entry))
+        return hold_slot_available(population, occupied, unknown_active)
+
+    def queue_director(self, report: DynamicWorldReport, sector_id: str, node: NodeFields, *,
+                       expected_node: str | None, recovery: bool, requires_auto: bool) -> str:
+        if (not self.is_current_report(report) or not report.calibrated or report.revision >= MAX_REVISION
+                or (node.kind == "recovery" and not recovery)):
+            raise ContentError(409, "The Director objective no longer has a matching runtime.")
+        _validate_location(report.terrain_id, node)
+        data = self._load()
+        nodes = dict(data.director_nodes)
+        current = next((key for key, entry in nodes.items() if entry.sector_id == sector_id), None)
+        if current != expected_node or (current and self._director_running(nodes[current])):
+            raise ContentError(409, "The sector changed before the objective could be queued.")
+        if current:
+            del nodes[current]
+        if len(nodes) >= MAX_DIRECTOR_NODES:
+            raise ContentError(409, "The Director objective budget is full.")
+        node_id = uuid4().hex
+        nodes[node_id] = DirectorNode(sector_id=sector_id, node=node, delivery=_Delivery(
+            operation_id=uuid4().hex, session_id=report.session_id, action="activate",
+        ), review_after=time.time() + DIRECTOR_ACK_SECONDS, requires_auto=requires_auto)
+        self._commit(data.model_copy(update={"director_nodes": nodes}))
+        return node_id
+
+    @staticmethod
+    def _director_running(entry: DirectorNode) -> bool:
+        return entry.outcome is None and entry.delivery.state in {"queued", "sent", "applied"}
+
+    def relay(self, report: DynamicWorldReport, *, director_nodes: set[str] | None = None) -> dict | None:
+        if not self.is_current_report(report) or not report.calibrated or report.revision >= MAX_REVISION:
             return None
+        data = self._load()
+        drafts = dict(data.drafts)
+        automatic = dict(data.director_nodes)
+        director_nodes = director_nodes or set()
 
         def eligible(draft: _Draft) -> bool:
             return draft.terrain_id == report.terrain_id and (
@@ -380,23 +524,43 @@ class DynamicWorld:
                 or (draft.stage is not None and draft.stage.after_session != report.session_id)
             )
 
-        node_id = sent or next((i for i, draft in drafts.items() if eligible(draft)), None)
-        if node_id is None:
-            self._commit(next_data)
+        sent_manual = next((i for i, d in drafts.items() if d.delivery and d.delivery.state == "sent"), None)
+        sent_director = next((i for i, d in automatic.items() if d.delivery.state == "sent"), None)
+        node_id = sent_manual or (sent_director if sent_director in director_nodes else None)
+        node_id = node_id or next((i for i, draft in drafts.items() if eligible(draft)), None)
+        if sent_director and node_id and node_id in drafts:
+            # A paused or no-longer-supported retry must not wedge manual work.
+            # The game revision still arbitrates any response already in flight.
+            old = automatic[sent_director]
+            automatic[sent_director] = old.model_copy(update={"delivery": old.delivery.model_copy(
+                update={"state": "stale", "reason": "manual_precedence"},
+            )})
+        if not node_id and not sent_director:
+            node_id = next((i for i, entry in automatic.items()
+                            if i in director_nodes and entry.delivery.state == "queued"), None)
+        if not node_id:
             return None
-        draft = drafts[node_id]
+        draft = drafts.get(node_id) or automatic[node_id]
         delivery = draft.delivery
-        if not sent:
+        if not delivery or delivery.state != "sent":
             if not delivery or delivery.state != "queued":
                 delivery = _Delivery(session_id=report.session_id, operation_id=uuid4().hex, action="activate")
             delivery = delivery.model_copy(update={"state": "sent", "revision": report.revision + 1})
-            drafts[node_id] = draft.model_copy(update={"stage": None, "delivery": delivery})
-        self._commit(next_data)  # Outbox is durable before bytes leave the server.
+            if node_id in drafts:
+                drafts[node_id] = draft.model_copy(update={"stage": None, "delivery": delivery})
+            else:
+                automatic[node_id] = draft.model_copy(update={"delivery": delivery,
+                                                             "review_after": time.time() + DIRECTOR_ACK_SECONDS})
+        # Outbox is durable before bytes leave the server.
+        self._commit(data.model_copy(update={"drafts": drafts, "director_nodes": automatic}))
         if delivery.revision != report.revision + 1:
             return None
         result = {"version": 1, "session_id": report.session_id, "terrain_id": report.terrain_id,
                   "scenario_id": report.scenario_id, "revision": delivery.revision,
                   "operation_id": delivery.operation_id, "action": delivery.action, "node_id": node_id}
         if delivery.action == "activate":
-            result["node"] = {"node_id": node_id, **draft.node.model_dump()}
+            result["node"] = {"node_id": node_id, **draft.node.model_dump(exclude_none=True)}
         return result
+
+    def exchange(self, report: DynamicWorldReport | None) -> dict | None:
+        return self.relay(report) if self.observe(report) else None

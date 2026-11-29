@@ -1,0 +1,48 @@
+/* Map selection and order staging. Inlined with the dashboard style nonce. */
+.tm-tools { display: grid; gap: 6px; min-width: 0; padding: 8px 10px; border-top: 1px solid var(--border, #2a3e33); }
+.tm-tools [hidden], .tm-menu[hidden] { display: none !important; }
+.tm-tools p { margin: 0; overflow-wrap: anywhere; }
+.tm-summary { font-size: .82rem; font-weight: 680; }
+.tm-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.tm-tools button[aria-pressed="true"] { border-color: var(--green, #6ee7a8); background: var(--green-bg, #173425); color: var(--green, #6ee7a8); }
+.tm-tools .status { min-height: 0; }
+.tm-tools .status:empty, .tm-review:empty, .tm-problem:empty, .tm-receipts:empty { display: none; }
+.tm-order { display: grid; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--border-strong, #3b5848); border-radius: 6px; background: var(--bg-elev, #0f1713); }
+.tm-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px; }
+.tm-fields label { display: grid; gap: 3px; min-width: 0; font-size: .75rem; color: var(--muted, #9eb5a4); }
+.tm-fields input, .tm-fields select { width: 100%; color: var(--text, #edf4ec); }
+.tm-review { font-size: .84rem; font-weight: 620; }
+.tm-problem { font-size: .8rem; color: var(--amber, #fbbf24); }
+.tm-receipts { display: grid; gap: 6px; max-height: 170px; overflow: auto; font-size: .76rem; }
+.tm-receipt-group h4 { margin: 0; font-size: .72rem; color: var(--muted, #9eb5a4); }
+.tm-receipt-group ul { margin: 2px 0 0; padding-left: 16px; overflow-wrap: anywhere; }
+.tm-receipt-group[data-state="pending"] h4, .tm-receipt-group[data-state="queued"] h4 { color: var(--amber, #fbbf24); }
+.tm-receipt-group[data-state="dispatched"] h4 { color: var(--green, #6ee7a8); }
+
+.tm-menu {
+  position: fixed; z-index: 60; display: grid; gap: 4px; width: min(260px, calc(100vw - 16px));
+  max-height: calc(100dvh - 90px); overflow: auto; padding: 8px;
+  border: 1px solid var(--border-strong, #3b5848); border-radius: 8px;
+  background: var(--bg-elev, #0f1713); box-shadow: 0 10px 30px rgba(0, 0, 0, .55);
+}
+.tm-menu p { margin: 0; padding: 0 2px 2px; font-size: .74rem; color: var(--muted, #9eb5a4); overflow-wrap: anywhere; }
+.tm-menu button { justify-content: flex-start; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+
+#battle-map { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#battle-map[data-tm="area"], #battle-map[data-tm="pick"],
+#battle-map[data-tm="area"] .map-pin, #battle-map[data-tm="pick"] .map-pin { cursor: crosshair; }
+
+#tactical-overlay * { fill: none; vector-effect: non-scaling-stroke; }
+#tactical-overlay .tm-ring { stroke: var(--green, #6ee7a8); stroke-width: 2; stroke-dasharray: 3 2; }
+#tactical-overlay .tm-box { fill: rgba(110, 231, 168, .12); stroke: var(--green, #6ee7a8); stroke-width: 1.5; stroke-dasharray: 5 3; }
+#tactical-overlay .tm-path { stroke: #ffffff; stroke-opacity: .75; stroke-width: 1.25; stroke-dasharray: 6 4; }
+#tactical-overlay .tm-target { stroke: #ffffff; stroke-width: 2.5; }
+#tactical-overlay .tm-invalid { stroke: var(--red, #f87171); }
+#tactical-overlay .tm-receipt { stroke-width: 2; }
+#tactical-overlay .tm-queued { stroke: var(--amber, #fbbf24); stroke-dasharray: 4 3; }
+#tactical-overlay .tm-dispatched { stroke: var(--green, #6ee7a8); stroke-opacity: .7; }
+
+@media (pointer: coarse), (max-width: 860px) {
+  .tm-tools button, .tm-tools input, .tm-tools select, .tm-menu button { min-height: 44px; }
+  .tm-row button { flex: 1 1 130px; }
+}

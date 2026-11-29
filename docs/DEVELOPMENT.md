@@ -8,12 +8,14 @@ python3 -m venv .venv
 python -m pip install --require-hashes --only-binary=:all: -r middleware/requirements.txt -r tests/requirements.txt
 python -m pip check
 python -m unittest discover -s tests
-python -m pytest -q middleware/test_runtime_security.py middleware/test_side_operations.py middleware/test_multi_game_dashboard.py
-node --test tests/test_tactical_dashboard.cjs
+python -m pytest -q middleware/test_runtime_security.py middleware/test_side_operations.py middleware/test_multi_game_dashboard.py middleware/test_dynamic_world.py middleware/test_intel_orders.py middleware/test_match_director.py middleware/test_match_director_qualification.py
+node --test tests/test_*.cjs
 for script in scripts/bootstrap-release.sh scripts/bootstrap-vps.sh scripts/install-vps.sh middleware/start.sh scripts/stop.sh; do bash -n "$script"; done
 ```
 
 These checks use synthetic game data and no model credentials. The middleware health check only tests liveness. Before making claims about in-game integration, verify an authenticated report and a visible game response from the intended Workshop addon and game build. [Addon setup](ADDON_SETUP.md)
+
+With Node 24 and a local Chromium, Chrome, or Edge, run `node tests/e2e_dashboard_browser.cjs` from the repo root. It starts two isolated middleware fixtures and verifies one unlock, legacy bookmarks, fleet switching, map gestures, heading updates, batch order dispatch, Author and Director, and chat actions on desktop and phone-sized layouts. The fixture does not prove that an in-game squad reached its destination.
 
 The side-operation tests exercise the existing authenticated report endpoint. The optional v1 start is returned once, on a report matching the original Core session and revision. Polling for legacy commands cannot consume it. Only Core reports outcomes. An acknowledgement timeout affects retry policy without creating an outcome.
 

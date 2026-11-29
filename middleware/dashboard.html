@@ -137,7 +137,6 @@
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
       flex-wrap: wrap;
     }
-    #field-intelligence-link { white-space: nowrap; min-height: 44px; display: inline-flex; align-items: center; }
     .game-tabs { display: flex; align-items: center; gap: 6px; overflow-x: auto; max-width: 100%; padding-bottom: 2px; flex: 1 1 auto; }
     .game-tab {
       display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px;
@@ -209,9 +208,16 @@
     #marker-layer[data-stale="true"] { opacity: .52; }
     .map-pin { cursor: pointer; }
     .map-pin .symbol { fill: var(--color); stroke: #0a1410; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .map-pin.native .symbol { fill: #121c16; stroke: var(--color); stroke-dasharray: 2 2; }
     .map-pin.site .symbol { fill: #121c16; stroke: var(--color); }
     .map-pin .halo { fill: transparent; stroke: transparent; stroke-width: 2.2; vector-effect: non-scaling-stroke; }
     .map-pin[data-selected="true"] .halo, .map-pin:focus-visible .halo { stroke: #ffffff; }
+    .map-pin[data-primary="true"] .halo { stroke: #ffffff; stroke-width: 3.4; }
+    .map-pin .track-label { fill: #fff; stroke: #0a1410; stroke-width: 3; vector-effect: non-scaling-stroke; paint-order: stroke; text-anchor: middle; pointer-events: none; }
+    .track-trail { fill: none; stroke: var(--player); stroke-opacity: .86; stroke-width: 2.5; stroke-dasharray: 5 3; vector-effect: non-scaling-stroke; }
+    #heading-layer[data-stale="true"] { opacity: .52; }
+    .player-heading { fill: var(--player); fill-opacity: .18; stroke: var(--player); stroke-opacity: .72; stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+    .player-heading[data-selected="true"] { fill-opacity: .29; stroke-opacity: .96; }
     .grid-bg { fill: #0d1614; stroke: #2c4738; stroke-width: 2; vector-effect: non-scaling-stroke; }
     .terrain-grid { stroke: #94d9ad; stroke-opacity: .22; stroke-width: 1; vector-effect: non-scaling-stroke; }
     .terrain-grid-major { stroke: #94d9ad; stroke-opacity: .38; stroke-width: 1.25; vector-effect: non-scaling-stroke; }
@@ -224,6 +230,21 @@
     .map-overlay p { padding: 10px 14px; border: 1px solid var(--border-strong); border-radius: 7px; background: rgba(12, 19, 15, .94); color: var(--text); max-width: 360px; font-size: .84rem; }
     .map-footer { padding: 7px 10px; border-top: 1px solid var(--border); font-size: .75rem; background: var(--bg-elev); }
     .map-footer a { color: var(--muted); }
+    .map-scale { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .map-scale svg { display: block; color: var(--muted); }
+    .map-match { border-radius: 0; margin-bottom: 0; }
+    .director-map-ring { fill: #191819b3; stroke: #a5bbff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .director-map-ring.sector { stroke-dasharray: 3 2; }
+    .director-map-label { fill: #a5bbff; stroke: #0a1410; stroke-width: 3; vector-effect: non-scaling-stroke; paint-order: stroke; text-anchor: middle; }
+    .director-card { overflow-wrap: anywhere; }
+    .director-card button, .director-card progress { margin-top: 6px; }
+    .director-card progress { display: block; width: 100%; accent-color: #a5bbff; }
+    .director-outcome[data-state="queued"], .director-outcome[data-state="stale"] { color: var(--amber); }
+    .director-outcome[data-state="applied"] { color: var(--green); }
+    .director-outcome[data-state="rejected"] { color: var(--red); }
+    .director-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; margin: 0; }
+    .director-facts dd { margin: 0; }
+    #director-ttl { max-width: 11ch; }
 
     /* Unit Inspector Card */
     .inspector-card { border-color: var(--border-strong); background: var(--bg-elev); }
@@ -319,9 +340,10 @@
       .side-tabs { display: none; }
       .map-toolbar { padding: 6px 8px; }
       .map-window { min-height: 300px; height: clamp(320px, 56dvh, 520px); }
+      .workspace[data-mobile-view="author"] .map-window { min-height: 245px; height: clamp(245px, 40dvh, 420px); }
       .mobile-hidden { display: none !important; }
       nav.mobile-nav {
-        display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px;
+        display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px;
         position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
         background: rgba(11, 17, 14, .97); border-top: 1px solid var(--border-strong);
         padding: 5px 6px calc(6px + env(safe-area-inset-bottom));
@@ -338,6 +360,8 @@
     @media (max-width: 420px) {
       .fleet-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
+    /* GODMODE_TACTICAL_MAP_CSS */
+    /* GODMODE_DASHBOARD_AUTHOR_CSS */
   </style>
 </head>
 <body>
@@ -368,7 +392,7 @@
       <form id="unlock-form" class="stack" autocomplete="off">
         <label for="admin-key">Admin API key</label>
         <input id="admin-key" type="password" required minlength="32" maxlength="128" autocomplete="off" spellcheck="false" autocapitalize="off">
-        <div><button id="unlock" type="submit" class="primary">Unlock</button></div>
+        <div><button id="unlock" type="submit" class="primary" disabled>Unlock</button></div>
       </form>
       <noscript><p>JavaScript is required to unlock and operate the dashboard.</p></noscript>
     </section>
@@ -384,7 +408,6 @@
           <select id="game-select" aria-label="Select game server"></select>
         </div>
         <span id="fleet-summary-badge" class="meta tabular"></span>
-        <a id="field-intelligence-link" class="meta" href="dashboard/field-intelligence" hidden>Field intelligence ↗</a>
       </section>
 
       <section class="kpi-strip" aria-label="Selected server summary">
@@ -421,6 +444,7 @@
               </div>
               <div class="actions">
                 <button id="toggle-filters" type="button" class="compact" aria-expanded="false" aria-controls="map-filters">Filters</button>
+                <button id="open-tracks" type="button" class="compact" aria-controls="view-situation">Tracks</button>
                 <button id="focus" type="button" class="compact" disabled>Focus players</button>
               </div>
             </div>
@@ -431,25 +455,60 @@
                 <label><input type="checkbox" data-layer="enemy" checked><span class="swatch enemy"></span>Enemy <span class="tabular meta" data-layer-count="enemy"></span></label>
                 <label><input type="checkbox" data-layer="vehicle" checked><span class="swatch vehicle"></span>Vehicles <span class="tabular meta" data-layer-count="vehicle"></span></label>
                 <label><input type="checkbox" data-layer="site"><span class="swatch site"></span>Sites <span class="tabular meta" data-layer-count="site"></span></label>
+                <label><input id="show-labels" type="checkbox" checked>Labels</label>
+                <label title="Show the player's reported facing, not their field of view."><input id="show-heading" type="checkbox" checked>Player heading</label>
+                <label><input id="show-density" type="checkbox">Density</label>
+                <label><input id="show-director" type="checkbox">Director</label>
               </fieldset>
               <div class="filter-row">
                 <input id="track-filter" type="search" maxlength="80" placeholder="Filter tracks (name, faction, order)…" aria-label="Filter map tracks">
+                <select id="track-mobility" aria-label="Filter tracks by player mobility">
+                  <option value="all">All tracks</option>
+                  <option value="mounted">Mounted players</option>
+                  <option value="foot">Players on foot</option>
+                </select>
                 <label class="meta" for="terrain">Basemap</label>
                 <select id="terrain" aria-label="Map basemap mode">
-                  <option value="auto">Server default</option>
+                  <option value="auto">Match / server default</option>
                   <option value="everon">Everon · satellite (12.8 km)</option>
+                  <option value="arland">Arland · relief (4.1 km)</option>
                   <option value="grid-12800">Enfusion grid (12.8 km)</option>
                   <option value="grid-4096">Arland / 4.1 km grid</option>
                 </select>
+                <label class="meta" for="map-appearance">Color</label>
+                <select id="map-appearance">
+                  <option value="color">Full color</option>
+                  <option value="muted">Reduced color</option>
+                </select>
               </div>
             </div>
+            <p id="map-match-warning" class="banner map-match" role="status" hidden></p>
             <div class="map-window">
               <svg id="battle-map" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12800 12800" tabindex="0"
                    aria-label="Tactical map. Use arrow keys to pan, plus and minus to zoom, and Home to fit.">
+                <defs>
+                  <filter id="arland-color" color-interpolation-filters="sRGB" x="0%" y="0%" width="100%" height="100%">
+                    <feColorMatrix type="saturate" values="0"/>
+                    <feComponentTransfer>
+                      <feFuncR type="table" tableValues=".04 .06 .13 .22 .28 .36 .46 .55 .64 .72 .8 .84 .88 .92 .96 1"/>
+                      <feFuncG type="table" tableValues=".08 .19 .29 .39 .45 .51 .57 .62 .67 .73 .78 .83 .87 .91 .95 1"/>
+                      <feFuncB type="table" tableValues=".15 .28 .24 .21 .23 .25 .29 .35 .42 .49 .56 .62 .68 .74 .81 .91"/>
+                    </feComponentTransfer>
+                  </filter>
+                  <filter id="everon-muted" color-interpolation-filters="sRGB" x="0%" y="0%" width="100%" height="100%">
+                    <feColorMatrix type="saturate" values=".28"/>
+                  </filter>
+                </defs>
                 <rect id="grid-canvas" class="grid-bg" x="0" y="0" width="12800" height="12800" hidden></rect>
                 <image id="basemap" width="12800" height="12800" preserveAspectRatio="none"></image>
                 <g id="grid-layer" pointer-events="none" aria-hidden="true"></g>
                 <g id="place-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="density-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="trail-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="heading-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="director-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="author-layer" pointer-events="none" aria-hidden="true"></g>
+                <g id="tactical-overlay" pointer-events="none" aria-hidden="true"></g>
                 <g id="marker-layer"></g>
               </svg>
               <div id="map-overlay" class="map-overlay"><p id="map-message">Select a server terrain to render the tactical map.</p></div>
@@ -460,8 +519,13 @@
                 <button id="fit" type="button" aria-label="Fit entire map">Fit</button>
               </div>
             </div>
+            <!-- GODMODE_TACTICAL_MAP_CONTROLS -->
             <div class="map-footer bar">
               <span id="map-position" class="meta tabular">East and north in meters</span>
+              <span id="map-scale" class="map-scale meta tabular" hidden>
+                <svg id="map-scale-svg" height="8" width="64" aria-hidden="true"><path id="map-scale-line" stroke="currentColor" fill="none"/></svg>
+                <span id="map-scale-label"></span>
+              </span>
               <span id="map-attribution" class="meta">
                 <span id="everon-credit" hidden>Imagery <a href="https://reforgercommandcenter.com/" target="_blank" rel="noopener noreferrer">RCC</a> ·
                   <a href="https://reforger.recoil.org/everon/" target="_blank" rel="noopener noreferrer">Bewilderbeest</a> ·
@@ -494,6 +558,8 @@
           <nav class="side-tabs" aria-label="Operations panels">
             <button type="button" data-side-view="situation" aria-controls="view-situation" aria-pressed="true">Situation</button>
             <button type="button" data-side-view="operations" aria-controls="view-operations" aria-pressed="false">AI Ops</button>
+            <button type="button" data-side-view="author" aria-controls="view-author" aria-pressed="false">Author</button>
+            <button type="button" id="tab-director" data-side-view="director" aria-controls="view-director" aria-pressed="false">Director</button>
             <button type="button" data-side-view="controls" aria-controls="view-controls" aria-pressed="false">Controls</button>
             <button type="button" data-side-view="chat" aria-controls="view-chat" aria-pressed="false">Chat</button>
             <button type="button" data-side-view="fleet" aria-controls="view-fleet" aria-pressed="false">Fleet</button>
@@ -510,7 +576,7 @@
               <ul id="objectives" class="scroll-list"></ul>
             </section>
 
-            <section class="panel" aria-labelledby="track-heading">
+            <section id="tracks-panel" class="panel" aria-labelledby="track-heading">
               <div class="bar">
                 <h2 id="track-heading">Reported tracks</h2>
                 <span id="roster-count" class="meta tabular"></span>
@@ -526,6 +592,14 @@
               <p id="events-empty" class="meta">No recent game events reported.</p>
               <ul id="events" class="scroll-list"></ul>
             </section>
+          </div>
+
+          <div id="view-author" class="side-pane" hidden>
+            <!-- GODMODE_DASHBOARD_AUTHOR_PANEL -->
+          </div>
+
+          <div id="view-director" class="side-pane" hidden>
+            <!-- GODMODE_DASHBOARD_DIRECTOR_PANEL -->
           </div>
 
           <div id="view-operations" class="side-pane" hidden>
@@ -653,15 +727,16 @@
             <section class="panel" aria-labelledby="chat-heading">
               <div class="bar">
                 <h2 id="chat-heading">Chat with the Game Master</h2>
-                <span id="chat-target-badge" class="badge">Advisory only</span>
+                <span id="chat-target-badge" class="badge">No game selected</span>
               </div>
-              <p class="meta">Ask about the selected server’s match state, decisions, or plans. Replies are advisory only and cannot issue game orders.</p>
+              <p class="meta">Ask about the match, or use Run in game to queue an action for this server. Try “Start the chaos”, “Set weather to Rainy”, or “Set time to 21:30”.</p>
               <ul id="chat-history" class="scroll-list" aria-label="Chat transcript"></ul>
               <form id="chat-form" class="stack">
-                <label for="chat-input">Ask the Game Master</label>
-                <textarea id="chat-input" maxlength="1000" rows="3" placeholder="What is the current objective, and what is the AI planning next?" required></textarea>
+                <label for="chat-input">Message the Game Master</label>
+                <textarea id="chat-input" maxlength="1000" rows="3" placeholder="What is the current objective? Or tell the Game Master what to change." required></textarea>
                 <div class="actions">
-                  <button id="chat-send" type="submit" class="primary">Send</button>
+                  <button id="chat-send" type="submit" value="ask">Ask</button>
+                  <button id="chat-run" type="submit" value="command" class="primary" disabled>Run in game</button>
                   <button id="chat-clear" type="button">Clear chat</button>
                 </div>
               </form>
@@ -685,11 +760,13 @@
   </main>
 
   <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile sections" hidden>
-    <button type="button" data-mobile-view="map" aria-pressed="true">Map</button>
-    <button type="button" data-mobile-view="fleet" aria-pressed="false">Fleet</button>
-    <button type="button" data-mobile-view="situation" aria-pressed="false">Sitrep</button>
-    <button type="button" data-mobile-view="operations" aria-pressed="false">AI Ops</button>
-    <button type="button" data-mobile-view="controls" aria-pressed="false">Controls</button>
+    <button type="button" data-mobile-view="map" aria-controls="map-column" aria-pressed="true">Map</button>
+    <button type="button" data-mobile-view="fleet" aria-controls="view-fleet" aria-pressed="false">Fleet</button>
+    <button type="button" data-mobile-view="situation" aria-controls="view-situation" aria-pressed="false">Sitrep</button>
+    <button type="button" data-mobile-view="operations" aria-controls="view-operations" aria-pressed="false">AI Ops</button>
+    <button type="button" data-mobile-view="author" aria-controls="view-author" aria-pressed="false">Author</button>
+    <button type="button" data-mobile-view="director" aria-controls="view-director" aria-pressed="false">Director</button>
+    <button type="button" data-mobile-view="controls" aria-controls="view-controls view-chat" aria-pressed="false">Controls</button>
   </nav>
 
   <script nonce="GODMODE_CSP_NONCE">

@@ -4,26 +4,25 @@
   const STALE_AFTER = 75;
   const KINDS = {player: "Player", friendly: "Friendly AI", enemy: "Enemy AI", vehicle: "Vehicle", site: "Site"};
   const VALID_GAME_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+  const VALID_GROUP_ID = /^[a-zA-Z0-9_.:-]{1,64}$/;
+  const MAP_PROFILES_PATH = "/api/dashboard/maps";
+  const FIELD_READS = new Set(["content", "secrets", "intel", "director"]);
+  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders", "director-action"]);
   const DIAGNOSTIC_VIEWS = new Set([
     "game", "commands", "tactical", "plan", "campaign", "health", "stats", "metrics",
     "server", "serverMetrics", "rcon", "behavior", "logs", "agents", "replays", "reports",
   ]);
-  // The PLACES data is from Bewilderbeest's EnfusionMapMaker, under APL-SA.
-  // See everon-map.NOTICE.md for source, license and calibration.
-  const PLACES = [
-    ["Everon Airport", 4893.46, 11800.709], ["Saint-Philippe", 4500.872, 10776.053],
-    ["Meaux", 4517.52, 9467.668], ["Tyrone", 4948.837, 9075.68],
-    ["Gravette", 4128.282, 7792.364], ["Montignac", 4775.641, 7086.945],
-    ["Entre-Deux", 5760.571, 7061.821], ["Lamentin", 1281.055, 5946.839],
-    ["Villeneuve", 2847.008, 6339.848], ["Provins", 5488.17, 6083.411],
-    ["Chotain", 7087.74, 6011.904], ["Figari", 5256.366, 5341.263],
-    ["Levie", 7456.592, 4737.094], ["Morton", 5137.254, 4009.941],
-    ["Durras", 8826.12, 2746.123], ["Saint-Pierre", 9689.432, 1558.166],
-  ];
+  const BUILTIN_TERRAINS = Object.freeze({
+    everon: {id: "everon", name: "Everon", size_m: WORLD, basemap: "everon", grid_step_m: 1000},
+    arland: {id: "arland", name: "Arland", size_m: 4096, basemap: "arland", grid_step_m: 500},
+  });
+  const isBuiltinTerrain = id => typeof id === "string" && Object.hasOwn(BUILTIN_TERRAINS, id);
   const array = value => Array.isArray(value) ? value : [];
   const clean = (value, length = 180) => typeof value === "string" ? value.trim().slice(0, length) : "";
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
   const label = value => clean(value).replace(/_/g, " ");
+  const normalizeHeading = degrees => Number.isFinite(degrees) ? (degrees % 360 + 360) % 360 : null;
+  const showHeading = degrees => (Math.round(degrees) % 360) + "°";
   const formatTime = hours => {
     if (!Number.isFinite(hours) || hours < 0 || hours > 24) return "";
     const minutes = Math.round(hours * 60) % 1440;
@@ -50,29 +49,60 @@
     return {east, north, altitude, x: east, y: span - north};
   }
 
-  function buildTracks(state, worldSize = WORLD) {
+  function scopedNativeAI(intel, scope, terrain, age, offline = false) {
+    const live = intel?.live;
+    return scope?.calibrated === true && live?.session_id && live.session_id === scope.session_id
+      && live.terrain_id === scope.terrain_id && scope.terrain_id === terrain && freshness(age, offline) === "live"
+      ? array(intel.native_ai_tracks) : [];
+  }
+
+  function buildTracks(state, worldSize = WORLD, nativeAI = []) {
+    // Older Conflict reports put VehicleManager rows in enemy_units. The explicit
+    // vehicle layer wins when both sources report the same object.
+    const friendly = array(state?.friendly_units);
+    const enemy = array(state?.enemy_units);
+    const legacyVehicles = [...enemy, ...friendly].filter(row => row?.unit_type === "vehicle");
     const sources = [
-      ["site", "spawn_anchors", "anchor_id"], ["enemy", "enemy_units", "unit_id"],
-      ["friendly", "friendly_units", "unit_id"], ["vehicle", "vehicle_states", "vehicle_id"],
-      ["player", "players", "player_id"],
+      ["site", array(state?.spawn_anchors), "anchor_id"],
+      ["enemy", enemy.filter(row => row?.unit_type !== "vehicle"), "unit_id"],
+      ["friendly", friendly.filter(row => row?.unit_type !== "vehicle"), "unit_id"],
+      ["vehicle", [...legacyVehicles, ...array(state?.vehicle_states)], "vehicle_id"],
+      ["player", array(state?.players), "player_id"],
     ];
     const tracks = new Map();
-    for (const [kind, field, keyField] of sources) {
-      for (const [index, row] of array(state?.[field]).entries()) {
+    for (const [kind, rows, keyField] of sources) {
+      for (const [index, row] of rows.entries()) {
         if (!row || typeof row !== "object") continue;
         const point = projectPosition(row.position, worldSize);
         if (!point) continue;
         const reportedId = row[keyField] ?? row.id ?? row.unit_id;
         const identity = Number.isInteger(reportedId) ? String(reportedId) : clean(reportedId, 64);
         const key = kind + ":" + (identity ? "id:" + identity : "row:" + index);
-        const name = clean(row.name) || (kind === "player" ? "" : identity) || KINDS[kind] + " " + (index + 1);
+        const name = clean(row.name) || (kind === "player" && identity ? "Player #" + identity : identity)
+          || KINDS[kind] + " " + (index + 1);
         const healthPct = Number.isFinite(row.health_pct) && row.health_pct >= 0 && row.health_pct <= 1 ? row.health_pct : null;
         const health = healthPct !== null ? Math.round(healthPct * 100) + "% health" : "";
         const unitType = label(row.unit_type || row.vehicle_type || row.anchor_type);
         const order = label(row.current_order || row.control_state);
+        const mounted = kind === "player" && typeof row.is_in_vehicle === "boolean" ? row.is_in_vehicle : null;
+        const vehicle = [row.vehicle_label, row.vehicle_type, row.vehicle].map(label)
+          .find(value => value && value.toLowerCase() !== "unknown") || "";
+        const vehicleSeat = mounted === true ? label(row.vehicle_seat) : "";
+        const mobility = mounted === true ? "Mounted" + (vehicle ? " · " + vehicle : "")
+          + (vehicleSeat === "operator" ? " · At controls" : vehicleSeat ? " · " + vehicleSeat : "")
+          : mounted === false ? "On foot" : kind === "player" ? "Mount status unreported" : "";
+        const [vx, , vz] = array(row.velocity);
+        const speed = kind === "player" && Number.isFinite(vx) && Number.isFinite(vz) ? Math.round(Math.hypot(vx, vz) * 3.6) : null;
+        const trail = kind === "player" ? array(row.position_trail).slice(0, 8)
+          .map(position => projectPosition(position, worldSize)).filter(Boolean) : [];
+        const group = (kind === "friendly" || kind === "enemy") && row.unit_type === "infantry_squad"
+          && VALID_GROUP_ID.test(identity) && !identity.includes("veh_") && Number.isInteger(row.strength)
+          && row.strength > 0 && healthPct > 0
+          ? identity : "";
         const details = [
-          KINDS[kind], clean(row.faction), unitType, health, order,
-          Number.isInteger(row.strength) && row.strength > 0 ? row.strength + " in group" : "",
+          KINDS[kind], clean(row.faction), mobility || unitType, health, order, label(row.order_status),
+          kind !== "vehicle" && Number.isInteger(row.strength) && row.strength > 0 ? row.strength + " in group" : "",
+          speed > 0 ? speed + " km/h" : "",
         ].filter(Boolean).join(" · ");
         tracks.set(key, {
           key, kind, id: identity, name, details, ...point,
@@ -88,26 +118,53 @@
           casualties: Number.isInteger(row.casualties) && row.casualties > 0 ? row.casualties : 0,
           engaging: row.is_engaging === true,
           suppressed: row.is_suppressed === true,
-          inVehicle: row.is_in_vehicle === true,
-          vehicle: clean(row.vehicle || row.vehicle_type, 64),
+          mounted, mobility, vehicle, vehicleSeat, speed, trail, group,
           weapon: clean(row.weapon, 64),
-          heading: Number.isFinite(row.heading) ? Math.round(row.heading) : null,
+          heading: kind === "player" ? normalizeHeading(row.heading) : null,
           notes: clean(row.notes, 180),
         });
       }
     }
+    for (const row of array(nativeAI)) {
+      if (!row || typeof row.track_id !== "string" || !/^native_ai_[1-9][0-9]{0,9}$/.test(row.track_id)
+          || !["friendly", "enemy"].includes(row.side) || !["US", "USSR", "FIA"].includes(row.faction)) continue;
+      const position = projectPosition(row.position, worldSize);
+      if (!position || (position.east === 0 && position.north === 0)) continue;
+      const key = "native:" + row.track_id;
+      if (!tracks.has(key)) tracks.set(key, {
+        key, id: row.track_id, kind: row.side, name: row.faction + " native AI",
+        faction: row.faction, details: KINDS[row.side] + " · Observation only",
+        unitType: "Native AI", group: "", native: true, heading: null, healthPct: null, trail: [], ...position,
+      });
+    }
     return [...tracks.values()];
   }
 
-  function filterTracks(tracks, enabledLayers, query = "") {
+  function filterTracks(tracks, enabledLayers, query = "", mobility = "all") {
     const q = clean(query, 80).toLowerCase();
     return array(tracks).filter(track => {
       if (enabledLayers && !enabledLayers.has(track.kind)) return false;
+      if (mobility === "mounted" && track.mounted !== true) return false;
+      if (mobility === "foot" && track.mounted !== false) return false;
       if (!q) return true;
       const haystack = [track.name, track.id, track.details, track.faction, track.order, track.unitType, KINDS[track.kind]]
         .filter(Boolean).join(" ").toLowerCase();
       return haystack.includes(q);
     });
+  }
+
+  function clusterTracks(tracks, metersPerPixel, selected = () => false) {
+    const bin = Math.max(1, 31 * metersPerPixel), cells = new Map();
+    for (const track of tracks) {
+      const id = selected(track.key) ? track.key : track.kind + ":" + Math.floor(track.x / bin) + ":" + Math.floor(track.y / bin);
+      if (!cells.has(id)) cells.set(id, []);
+      cells.get(id).push(track);
+    }
+    return [...cells.values()].map(members => ({
+      kind: members[0].kind, members,
+      x: members.reduce((sum, track) => sum + track.x, 0) / members.length,
+      y: members.reduce((sum, track) => sum + track.y, 0) / members.length,
+    }));
   }
 
   function objectivesFrom(state) {
@@ -121,7 +178,8 @@
       if (!entry || typeof entry !== "object") return [];
       const batch = entry.commands;
       const commands = array(Array.isArray(batch) ? batch : batch?.commands);
-      const headline = entry.source === "manual" ? "Admin queued" : "Game Master";
+      const headline = entry.source === "manual" ? "Admin queued"
+        : entry.source === "operator_chat" ? "Game Master chat queued" : "Game Master";
       const items = commands.slice(0, 8).flatMap(row => {
         const action = label(row?.command_type);
         if (!action) return [];
@@ -169,19 +227,22 @@
     return {executed, recentResults, tactics};
   }
 
-  function terrainConfigFor(game, overrideMode = "auto", fallbackHint = "") {
-    if (overrideMode === "everon") {
-      return {id: "everon", name: "Everon", size_m: 12800, basemap: "everon", grid_step_m: 1000};
-    }
+  function terrainConfigFor(game, overrideMode = "auto", fallbackHint = "", liveTerrain = "") {
+    if (isBuiltinTerrain(overrideMode)) return {...BUILTIN_TERRAINS[overrideMode]};
+    const t = game?.terrain;
     if (overrideMode === "grid-12800") {
-      return {id: "grid", name: "Enfusion Grid", size_m: 12800, basemap: "grid", grid_step_m: 1000};
+      const everon = (liveTerrain || t?.id || fallbackHint) === "everon";
+      return {id: everon ? "everon" : "grid", name: everon ? "Everon" : "Enfusion Grid", size_m: WORLD, basemap: "grid", grid_step_m: 1000};
     }
     if (overrideMode === "grid-4096") {
       return {id: "arland", name: "Arland / 4.1 km Grid", size_m: 4096, basemap: "grid", grid_step_m: 500};
     }
-    const t = game?.terrain;
+    if (isBuiltinTerrain(liveTerrain)) {
+      const profile = BUILTIN_TERRAINS[liveTerrain];
+      return {...profile, basemap: t?.id === liveTerrain && t.basemap === "grid" ? "grid" : profile.basemap};
+    }
     if (t?.id === "arland" && t.basemap === "arland") {
-      return {id: "arland", name: "Arland", size_m: 4096, basemap: "arland", grid_step_m: 500};
+      return {...BUILTIN_TERRAINS.arland};
     }
     if (t && typeof t === "object" && (t.basemap === "everon" || t.basemap === "grid")) {
       const size = Number.isFinite(t.size_m) && t.size_m >= 500 ? t.size_m : WORLD;
@@ -194,27 +255,29 @@
         grid_step_m: t.basemap === "everon" ? 1000 : step,
       };
     }
-    if (fallbackHint === "everon") {
-      return {id: "everon", name: "Everon", size_m: WORLD, basemap: "everon", grid_step_m: 1000};
-    }
+    if (isBuiltinTerrain(fallbackHint)) return {...BUILTIN_TERRAINS[fallbackHint]};
     return {id: "", name: "", size_m: WORLD, basemap: "none", grid_step_m: 1000};
   }
 
   function isAllowedDashboardPath(method, path) {
     if (typeof path !== "string" || !path.startsWith("/")) return false;
     if (method === "GET") {
-      if (path === "/api/dashboard/games" || path === "/api/dashboard/fleet" || (path === "/api/dashboard/maps/everon" || path === "/api/dashboard/maps/arland")) {
+      if (path === "/api/dashboard/games" || path === "/api/dashboard/fleet" || path === MAP_PROFILES_PATH
+          || path === MAP_PROFILES_PATH + "/everon" || path === MAP_PROFILES_PATH + "/arland") {
         return true;
       }
       const snap = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/snapshot$/.exec(path);
       if (snap && VALID_GAME_ID.test(snap[1])) return true;
       const diag = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/data\/([A-Za-z]+)$/.exec(path);
       if (diag && VALID_GAME_ID.test(diag[1]) && DIAGNOSTIC_VIEWS.has(diag[2])) return true;
+      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z-]+)$/.exec(path);
+      if (field && FIELD_READS.has(field[2])) return true;
       return false;
     }
     if (method === "POST") {
       const write = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/(manual-command|chat|reset)$/.exec(path);
-      return Boolean(write && VALID_GAME_ID.test(write[1]));
+      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z-]+)$/.exec(path);
+      return Boolean((write && VALID_GAME_ID.test(write[1])) || (field && FIELD_WRITES.has(field[2])));
     }
     return false;
   }
@@ -227,9 +290,9 @@
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-      WORLD, PLACES, projectPosition, buildTracks, filterTracks, objectivesFrom,
+      WORLD, projectPosition, buildTracks, scopedNativeAI, filterTracks, clusterTracks, objectivesFrom,
       activityFrom, executionSummaryFrom, terrainConfigFor, isAllowedDashboardPath,
-      freshness, formatTime, formatDuration,
+      freshness, formatTime, formatDuration, normalizeHeading,
     };
   }
   if (typeof document === "undefined") return;
@@ -242,7 +305,8 @@
   const base = new URL(".", location.href);
   const svg = byId("battle-map");
   const terrainSelect = byId("terrain");
-  const defaultTerrainHint = document.querySelector("main").dataset.terrain === "everon" ? "everon" : "";
+  const mapAppearance = byId("map-appearance");
+  const defaultTerrainHint = document.querySelector("main").dataset.terrain;
   const layerInputs = [...document.querySelectorAll("[data-layer]")];
   const sideButtons = [...document.querySelectorAll("[data-side-view]")];
   const mobileButtons = [...document.querySelectorAll("[data-mobile-view]")];
@@ -262,13 +326,14 @@
   };
 
   let session, timer, fleetTimer;
-  let switchSerial = 0, debugSerial = 0, terrainSerial = 0, fleetSerial = 0;
+  let switchSerial = 0, debugSerial = 0, terrainSerial = 0, fleetSerial = 0, intelSerial = 0;
   let gameAbort;
   let games = [], selectedGameId = "", fleetById = new Map();
-  let currentSnap = null, receipt = 0, tracks = [], selection = "";
+  let currentSnap = null, receipt = 0, tracks = [], selection = "", fieldIntel;
   let activeTerrain = terrainConfigFor(null, "auto", defaultTerrainHint);
   const mapBlobUrls = new Map();
-  let mapReady = false, drag;
+  const mapProfiles = new Map();
+  let mapReady = false, tactics, author, director;
   let activeSideView = "situation", activeMobileView = "map";
   let transcriptsByGame = new Map();
   let camera = {x: WORLD / 2, y: WORLD / 2, span: WORLD};
@@ -277,6 +342,55 @@
 
   const currentGame = () => games.find(g => g.id === selectedGameId) || null;
   const currentTranscript = (id = selectedGameId) => transcriptsByGame.get(id) || [];
+  const gameSnapshot = () => currentSnap?.sections?.game?.ok ? currentSnap.sections.game.data : null;
+  const mapScope = () => gameSnapshot()?.map_scope;
+  const reportedTerrainId = () => mapScope()?.calibrated === true && isBuiltinTerrain(mapScope().terrain_id)
+    ? mapScope().terrain_id : "";
+  const desiredTerrain = () => {
+    const game = currentGame();
+    const hint = !game || game.kind === "local" ? defaultTerrainHint : "";
+    return terrainConfigFor(game, terrainSelect.value, hint, reportedTerrainId());
+  };
+  const sameTerrain = (a, b) => a.id === b.id && a.basemap === b.basemap && a.size_m === b.size_m
+    && a.grid_step_m === b.grid_step_m;
+  const authorVisible = () => Boolean(session?.unlocked && !byId("view-author").hidden);
+  const directorVisible = () => Boolean(session?.unlocked && !byId("view-director").hidden);
+
+  function mapMismatch() {
+    const expected = reportedTerrainId() || currentGame()?.terrain?.id;
+    return isBuiltinTerrain(expected) && Boolean(activeTerrain.id) && activeTerrain.id !== expected ? expected : "";
+  }
+
+  function mapContext() {
+    const scope = mapScope(), terrainId = activeTerrain.id, sessionId = scope?.session_id || "";
+    const calibrated = isBuiltinTerrain(terrainId) && activeTerrain.size_m === BUILTIN_TERRAINS[terrainId].size_m;
+    const canActivate = Boolean(mapReady && calibrated && reportedTerrainId() === terrainId && sessionId
+      && session?.unlocked && currentGame()?.configured && currentSnap?.reachability === "online"
+      && freshness(reportAge()) === "live");
+    return {
+      ready: mapReady, span: activeTerrain.size_m, metersPerPixel: view.metersPerPixel,
+      gameId: selectedGameId, gameName: currentGame()?.name || selectedGameId,
+      terrainId, terrainName: activeTerrain.name, sessionId, calibrated, canActivate,
+    };
+  }
+
+  function liveChatMatch() {
+    const missionId = gameSnapshot()?.state?.mission_id;
+    return currentSnap?.reachability === "online" && freshness(reportAge()) === "live" && missionId
+      ? {mission_id: missionId, dynamic_session_id: mapScope()?.session_id ?? null}
+      : null;
+  }
+
+  function tacticalState() {
+    const context = mapContext();
+    const live = fieldIntel?.live;
+    const sameMatch = Boolean(live && live.session_id === context.sessionId && live.terrain_id === context.terrainId);
+    const intel = fieldIntel && {
+      live: sameMatch ? live : null,
+      orders: array(fieldIntel.orders).filter(row => row.session_id === context.sessionId && row.terrain_id === context.terrainId),
+    };
+    return {...context, authorActive: authorVisible(), tracks: visibleTracks(), intel, canOrder: context.canActivate && sameMatch};
+  }
 
   function showStatus(message, error = false, id = "status") {
     const el = byId(id);
@@ -313,17 +427,65 @@
     return isMap ? response.blob() : response.json();
   }
 
+  function requestField(action, method = "GET", payload) {
+    const id = selectedGameId, active = session;
+    if (!active?.unlocked || !VALID_GAME_ID.test(id) || !currentGame()?.configured) {
+      return Promise.reject(new Error("Select a configured game first."));
+    }
+    const path = "/api/dashboard/games/" + encodeURIComponent(id) + "/field/" + action;
+    const body = payload === undefined ? undefined : JSON.stringify(payload);
+    return request(active, path, method, body, method === "GET" ? gameAbort?.signal : null);
+  }
+
+  async function refreshIntel() {
+    if (!session?.unlocked || !currentGame()?.configured) return;
+    const attempt = ++intelSerial;
+    const hadNativeTracks = Array.isArray(fieldIntel?.native_ai_tracks);
+    try {
+      const value = await requestField("intel");
+      if (attempt !== intelSerial) return;
+      fieldIntel = value;
+    } catch (error) {
+      if (attempt !== intelSerial || error.name === "AbortError") return;
+      fieldIntel = undefined;
+    }
+    if (hadNativeTracks || Array.isArray(fieldIntel?.native_ai_tracks)) syncTracksAndMap(false);
+    else tactics?.refresh();
+  }
+
+  function queueMapOrders(payload) {
+    const context = tacticalState();
+    if (!context.canOrder || payload.session_id !== context.sessionId || payload.terrain_id !== context.terrainId) {
+      return Promise.reject(new Error("The live match changed. Select the groups and destination again."));
+    }
+    return requestField("orders", "POST", payload);
+  }
+
+  async function loadMapProfiles(active) {
+    try {
+      const result = await request(active, MAP_PROFILES_PATH);
+      if (active !== session) return;
+      for (const entry of array(result?.terrains)) {
+        if (isBuiltinTerrain(entry?.id)) mapProfiles.set(entry.id, entry);
+      }
+      scheduleDraw();
+    } catch {
+      // Terrain imagery and grid remain usable without optional landmark labels.
+    }
+  }
+
   function clearMapLayers() {
     byId("basemap").removeAttribute("href");
     byId("grid-canvas").hidden = true;
-    byId("grid-layer").replaceChildren();
-    byId("place-layer").replaceChildren();
-    byId("marker-layer").replaceChildren();
+    for (const id of ["grid-layer", "place-layer", "density-layer", "trail-layer", "heading-layer", "author-layer", "director-layer", "tactical-overlay", "marker-layer"]) {
+      byId(id).replaceChildren();
+    }
+    byId("map-scale").hidden = true;
     mapReady = false;
     setMapPosition(null);
   }
 
-  function revokeEveronBlob() {
+  function revokeMapBlobs() {
     for (const url of mapBlobUrls.values()) URL.revokeObjectURL(url);
     mapBlobUrls.clear();
   }
@@ -342,17 +504,21 @@
     debugSerial++;
     terrainSerial++;
     fleetSerial++;
+    intelSerial++;
     games = [];
     selectedGameId = "";
     fleetById = new Map();
     currentSnap = null;
+    fieldIntel = undefined;
     tracks = [];
     selection = "";
     transcriptsByGame = new Map();
-    drag = undefined;
-    svg.dataset.drag = "false";
+    tactics?.reset();
+    author?.reset();
+    director?.reset();
     clearMapLayers();
-    revokeEveronBlob();
+    revokeMapBlobs();
+    mapProfiles.clear();
     byId("console").hidden = true;
     byId("mast-controls").hidden = true;
     byId("mobile-nav").hidden = true;
@@ -369,7 +535,10 @@
     byId("header-title").textContent = "Tactical dashboard";
     byId("header-subtitle").textContent = "Arma Reforger · Multi-server operations";
     terrainSelect.value = "auto";
+    mapAppearance.value = "color";
+    byId("track-mobility").value = "all";
     for (const input of layerInputs) input.checked = input.defaultChecked;
+    for (const id of ["show-labels", "show-heading", "show-density", "show-director"]) byId(id).checked = byId(id).defaultChecked;
     activeSideView = "situation";
     activeMobileView = "map";
     applyViewVisibility();
@@ -399,15 +568,19 @@
     }
     const mapCol = byId("map-column");
     const sideCol = byId("side-column");
+    const hadDirector = directorVisible();
     const panes = {
       situation: byId("view-situation"),
       operations: byId("view-operations"),
+      author: byId("view-author"),
+      director: byId("view-director"),
       controls: byId("view-controls"),
       chat: byId("view-chat"),
       fleet: byId("view-fleet"),
     };
+    mapCol.parentElement.dataset.mobileView = isNarrow ? activeMobileView : "";
     if (isNarrow) {
-      mapCol.classList.toggle("mobile-hidden", activeMobileView !== "map");
+      mapCol.classList.toggle("mobile-hidden", !["map", "author"].includes(activeMobileView));
       sideCol.classList.toggle("mobile-hidden", activeMobileView === "map");
       for (const [name, el] of Object.entries(panes)) {
         if (activeMobileView === "controls") {
@@ -429,6 +602,9 @@
         btn.setAttribute("aria-pressed", String(btn.dataset.sideView === activeSideView));
       }
     }
+    author?.sync();
+    if (!hadDirector && directorVisible()) void director?.refresh();
+    tactics?.refresh();
     if (!mapCol.classList.contains("mobile-hidden")) scheduleDraw();
   }
 
@@ -441,14 +617,16 @@
   }
 
   function showMobileView(name) {
+    const changed = activeMobileView !== name;
     activeMobileView = name;
     if (name !== "map") activeSideView = name;
     applyViewVisibility();
+    if (changed && isNarrowViewport()) window.scrollTo({top: 0, behavior: "instant"});
   }
 
   function drawGrid(worldSize, step, showLabels) {
     const grid = document.createDocumentFragment();
-    const majorStep = step >= 1000 ? step * 2 : step * 2;
+    const majorStep = step * 2;
     for (let i = 0; i <= worldSize; i += step) {
       const major = i === 0 || i === worldSize || (i % majorStep === 0);
       const cls = major ? "terrain-grid-major" : "terrain-grid";
@@ -466,26 +644,48 @@
     byId("grid-layer").replaceChildren(grid);
   }
 
+  function renderMapContext() {
+    const {basemap, name, size_m: span} = activeTerrain;
+    const fullColor = mapAppearance.value === "color";
+    byId("terrain-badge").textContent = basemap === "everon" ? "Everon · satellite"
+      : basemap === "arland" ? "Arland · " + (fullColor ? "color relief" : "relief")
+      : basemap === "grid" ? (name || "Enfusion") + " · " + (span / 1000).toFixed(1) + " km grid"
+      : "No terrain set";
+    mapAppearance.disabled = !isBuiltinTerrain(basemap);
+    const filter = basemap === "arland" && fullColor ? "arland-color"
+      : basemap === "everon" && !fullColor ? "everon-muted" : "";
+    if (filter) byId("basemap").setAttribute("filter", "url(#" + filter + ")");
+    else byId("basemap").removeAttribute("filter");
+
+    const expected = mapMismatch();
+    const warning = byId("map-match-warning");
+    warning.hidden = !expected;
+    warning.textContent = expected
+      ? "This server is on " + BUILTIN_TERRAINS[expected].name
+        + ". Choose Match / server default to plot its tracks and use live map orders."
+      : "";
+  }
+
+  function syncTracksAndMap(panels = true) {
+    const native = scopedNativeAI(fieldIntel, mapScope(), activeTerrain.id, reportAge(), currentSnap?.reachability !== "online");
+    tracks = mapMismatch() ? [] : buildTracks(gameSnapshot()?.state, activeTerrain.size_m, native);
+    tactics?.refresh();
+    renderTrackViews();
+    if (panels) {
+      author?.sync();
+      director?.sync();
+    }
+    scheduleDraw();
+  }
+
   async function configureTerrain(forceReload = false) {
     const active = session;
-    const game = currentGame();
-    const nextTerrain = terrainConfigFor(game, terrainSelect.value, defaultTerrainHint);
-    const sameTerrain = !forceReload
-      && mapReady
-      && activeTerrain.basemap === nextTerrain.basemap
-      && activeTerrain.size_m === nextTerrain.size_m
-      && activeTerrain.grid_step_m === nextTerrain.grid_step_m
-      && activeTerrain.id === nextTerrain.id;
+    const nextTerrain = desiredTerrain();
+    const keepMap = !forceReload && mapReady && sameTerrain(activeTerrain, nextTerrain);
     activeTerrain = nextTerrain;
     const span = activeTerrain.size_m;
 
-    byId("terrain-badge").textContent = activeTerrain.basemap === "everon"
-      ? "Everon · satellite"
-      : activeTerrain.basemap === "arland" ? "Arland · relief"
-      : activeTerrain.basemap === "grid"
-        ? (activeTerrain.name || "Enfusion") + " · " + (span / 1000).toFixed(1) + " km grid"
-        : "No terrain set";
-
+    renderMapContext();
     byId("everon-credit").hidden = activeTerrain.basemap !== "everon";
     byId("arland-credit").hidden = activeTerrain.basemap !== "arland";
     byId("grid-credit").hidden = ["everon", "arland"].includes(activeTerrain.basemap);
@@ -496,7 +696,10 @@
       byId("grid-credit").textContent = "Select a basemap under Filters";
     }
 
-    if (sameTerrain) return;
+    if (keepMap) {
+      syncTracksAndMap();
+      return;
+    }
     const attempt = ++terrainSerial;
     clearMapLayers();
     byId("basemap").setAttribute("width", String(span));
@@ -504,11 +707,11 @@
     byId("grid-canvas").setAttribute("width", String(span));
     byId("grid-canvas").setAttribute("height", String(span));
     fit();
+    syncTracksAndMap();
 
     if (!active?.unlocked) return;
     if (activeTerrain.basemap === "none") {
-      setMapOverlay("No terrain preset is configured for this server. Open Filters to pick Everon satellite or a metric grid.");
-      renderTrackViews();
+      setMapOverlay("No terrain reported or configured. Open Filters to choose a basemap or metric grid.");
       return;
     }
     if (activeTerrain.basemap === "grid") {
@@ -516,8 +719,7 @@
       mapReady = true;
       setMapOverlay("");
       drawGrid(span, activeTerrain.grid_step_m, true);
-      renderTrackViews();
-      scheduleDraw();
+      syncTracksAndMap();
       return;
     }
 
@@ -529,8 +731,7 @@
       mapReady = true;
       setMapOverlay("");
       drawGrid(span, step, false);
-      renderTrackViews();
-      scheduleDraw();
+      syncTracksAndMap();
     };
     if (mapBlobUrls.has(imageId)) {
       applyImage(mapBlobUrls.get(imageId));
@@ -575,13 +776,25 @@
 
   function renderCamera() {
     const span = activeTerrain.size_m || WORLD;
-    const ratio = (svg.clientWidth || 1) / (svg.clientHeight || 1);
+    const pixelsWide = svg.clientWidth, pixelsHigh = svg.clientHeight;
+    if (!pixelsWide || !pixelsHigh) return;
+    const ratio = pixelsWide / pixelsHigh;
     const width = camera.span * Math.max(1, ratio);
     const height = camera.span * Math.max(1, 1 / ratio);
     camera.x = width < span ? clamp(camera.x, width / 2, span - width / 2) : span / 2;
     camera.y = height < span ? clamp(camera.y, height / 2, span - height / 2) : span / 2;
-    view = {x: camera.x - width / 2, y: camera.y - height / 2, width, height, metersPerPixel: width / (svg.clientWidth || 1)};
+    view = {x: camera.x - width / 2, y: camera.y - height / 2, width, height, metersPerPixel: width / pixelsWide};
     svg.setAttribute("viewBox", [view.x, view.y, width, height].join(" "));
+    const distance = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000]
+      .find(meters => meters / view.metersPerPixel >= 40 && meters / view.metersPerPixel <= 112);
+    const showScale = mapReady && Boolean(distance);
+    byId("map-scale").hidden = !showScale;
+    if (showScale) {
+      const pixels = Math.round(distance / view.metersPerPixel);
+      byId("map-scale-svg").setAttribute("width", pixels + 2);
+      byId("map-scale-line").setAttribute("d", "M1 1v5h" + pixels + "v-5");
+      byId("map-scale-label").textContent = distance >= 1000 ? (distance / 1000) + " km" : distance + " m";
+    }
   }
 
   function zoom(factor, clientX, clientY) {
@@ -612,24 +825,61 @@
 
   function visibleTracks() {
     if (!mapReady) return [];
-    return filterTracks(tracks, enabledLayers(), byId("track-filter").value);
+    return filteredTracks();
+  }
+
+  function filteredTracks() {
+    return filterTracks(tracks, enabledLayers(), byId("track-filter").value, byId("track-mobility").value);
   }
 
   function drawMarkers() {
     const pins = document.createDocumentFragment();
     const labels = document.createDocumentFragment();
+    const density = document.createDocumentFragment();
+    const headings = document.createDocumentFragment();
+    const shown = visibleTracks();
+    const trail = shown.find(track => track.key === selection)?.trail || [];
     if (mapReady) {
-      const r = 6.5 * view.metersPerPixel;
-      for (const track of visibleTracks()) {
+      const mpp = view.metersPerPixel, r = 6.5 * mpp;
+      const selected = key => Boolean(tactics?.isSelected(key));
+      const names = [];
+      // Heading is east of north in the report. The wedge starts at -Y and
+      // positive SVG rotation sends it clockwise, toward +X (east).
+      const coneRadius = 29 * mpp, coneHalfAngle = Math.PI / 7;
+      const coneX = Math.sin(coneHalfAngle) * coneRadius, coneY = -Math.cos(coneHalfAngle) * coneRadius;
+      const conePath = "M0 0 L" + -coneX + " " + coneY + " A" + coneRadius + " " + coneRadius
+        + " 0 0 1 " + coneX + " " + coneY + " Z";
+      const headingEnabled = byId("show-heading").checked;
+      if (byId("show-density").checked) {
+        for (const cluster of clusterTracks(shown, mpp, selected)) {
+          if (cluster.kind === "site") continue;
+          const count = cluster.members.length;
+          density.append(svgNode("circle", {cx: cluster.x, cy: cluster.y, r: (16 + Math.min(32, count * 4)) * mpp,
+            fill: "var(--" + cluster.kind + ")", opacity: Math.min(.28, .07 + count * .02)}));
+        }
+      }
+      // Keep selected markers above their neighbors for inspection and dragging.
+      const ordered = [...shown].sort((a, b) => Number(selected(a.key)) - Number(selected(b.key))
+        || Number(a.key === selection) - Number(b.key === selection));
+      for (const track of ordered) {
+        if (headingEnabled && track.heading !== null) {
+          headings.append(svgNode("path", {
+            d: conePath, class: "player-heading", "data-heading-track": track.key,
+            "data-selected": String(selected(track.key)),
+            transform: "translate(" + track.x + " " + track.y + ") rotate(" + track.heading + ")",
+          }));
+        }
         const pin = svgNode("g", {
           transform: "translate(" + track.x + " " + track.y + ")",
-          class: "map-pin " + track.kind,
+          class: "map-pin " + track.kind + (track.native ? " native" : ""),
           role: "button",
           tabindex: "0",
-          "aria-label": KINDS[track.kind] + ": " + track.name,
+          "aria-label": KINDS[track.kind] + ": " + track.name + (track.heading !== null ? " · heading " + showHeading(track.heading) : ""),
         });
         pin.dataset.track = track.key;
-        pin.dataset.selected = String(track.key === selection);
+        pin.dataset.selected = String(selected(track.key));
+        pin.dataset.primary = String(track.key === selection);
+        pin.setAttribute("aria-pressed", pin.dataset.selected);
         const title = svgNode("title");
         title.textContent = KINDS[track.kind] + " · " + track.name;
         const halo = svgNode("circle", {r: r * 1.6, class: "halo"});
@@ -637,19 +887,31 @@
         if (track.kind === "enemy" || track.kind === "friendly") {
           const points = track.kind === "enemy" ? [[0, -r], [r, r], [-r, r]] : [[0, -r], [r, 0], [0, r], [-r, 0]];
           symbol = svgNode("polygon", {points: points.map(p => p.join(",")).join(" "), class: "symbol"});
-        } else if (track.kind === "vehicle") {
+        } else if (track.kind === "vehicle" || track.mounted === true) {
           symbol = svgNode("rect", {x: -r, y: -r, width: 2 * r, height: 2 * r, rx: r * .22, class: "symbol"});
         } else {
           symbol = svgNode("circle", {r, class: "symbol"});
         }
         pin.append(title, halo, symbol);
+        if (byId("show-labels").checked && (selected(track.key) || camera.span <= 6000 || track.kind === "site")) {
+          const caption = track.name.slice(0, 30);
+          const width = (caption.length * 5.8 + 10) * mpp, top = track.y + r;
+          const box = {left: track.x - width / 2, right: track.x + width / 2, top, bottom: top + 16 * mpp};
+          if (track.key === selection || !names.some(b => b.left < box.right && b.right > box.left
+              && b.top < box.bottom && b.bottom > box.top)) {
+            const text = svgNode("text", {y: r + 12 * mpp, "font-size": 11 * mpp, class: "track-label"});
+            text.textContent = caption;
+            pin.append(text);
+            names.push(box);
+          }
+        }
         pins.append(pin);
       }
-      if (activeTerrain.basemap === "everon" && camera.span >= 850) {
+      if (camera.span >= 650 && byId("show-labels").checked) {
         const fontSize = (camera.span > 10000 ? 10 : 12) * view.metersPerPixel;
         const boxes = [];
-        for (const [name, east, north] of PLACES) {
-          const y = WORLD - north - 13 * view.metersPerPixel;
+        for (const [name, east, north] of array(mapProfiles.get(activeTerrain.id)?.places)) {
+          const y = activeTerrain.size_m - north - 13 * view.metersPerPixel;
           const halfWidth = (name.length * .34 + .5) * fontSize;
           const box = {left: east - halfWidth, right: east + halfWidth, top: y - fontSize, bottom: y + .35 * fontSize};
           if (boxes.some(other => other.left < box.right && box.left < other.right
@@ -661,11 +923,17 @@
         }
       }
     }
-    const oldFocus = document.activeElement?.dataset.track;
+    const layer = byId("marker-layer");
+    const oldFocus = layer.contains(document.activeElement) ? document.activeElement.dataset.track : "";
     byId("place-layer").replaceChildren(labels);
-    byId("marker-layer").replaceChildren(pins);
+    byId("density-layer").replaceChildren(density);
+    byId("heading-layer").replaceChildren(headings);
+    byId("trail-layer").replaceChildren(...(trail.length > 1 ? [svgNode("polyline", {
+      class: "track-trail", points: trail.map(({x, y}) => x + "," + y).join(" "),
+    })] : []));
+    layer.replaceChildren(pins);
     if (oldFocus) {
-      const next = [...byId("marker-layer").children].find(child => child.dataset.track === oldFocus);
+      const next = [...layer.children].find(child => child.dataset.track === oldFocus);
       (next || svg).focus({preventScroll: true});
     }
   }
@@ -676,6 +944,9 @@
       drawFrame = undefined;
       renderCamera();
       drawMarkers();
+      tactics?.drawOverlay();
+      author?.draw();
+      director?.draw();
     });
   }
 
@@ -720,8 +991,17 @@
     if (track.order) addField("Order / State", track.order + (track.orderStatus ? " (" + track.orderStatus + ")" : ""));
     if (track.combatMode || track.stance) addField("Posture", [track.combatMode, track.stance, track.formation].filter(Boolean).join(" · "));
     if (track.weapon) addField("Weapon", track.weapon);
-    if (track.inVehicle || track.vehicle) addField("Vehicle", track.vehicle || "Mounted");
-    if (track.heading !== null && track.kind === "player") addField("Heading", track.heading + "°", true);
+    if (track.kind === "player") {
+      addField("Mobility", track.mounted === true ? "Mounted" : track.mounted === false ? "On foot" : "Not reported");
+      if (track.mounted === true) {
+        addField("Vehicle", track.vehicle);
+        addField("Seat", track.vehicleSeat === "operator" ? "At controls" : track.vehicleSeat);
+      }
+      if (track.speed !== null) addField("Speed", track.speed + " km/h", true);
+    } else if (track.vehicle) {
+      addField("Vehicle", track.vehicle);
+    }
+    if (track.heading !== null) addField("Heading", showHeading(track.heading), true);
     if (track.engaging || track.suppressed) {
       addField("Combat flags", [track.engaging ? "Engaging" : "", track.suppressed ? "Suppressed" : ""].filter(Boolean).join(" · "));
     }
@@ -744,24 +1024,33 @@
       const kind = el.dataset.layerCount;
       el.textContent = "(" + (counts[kind] || 0) + ")";
     }
-    const list = mapReady ? visibleTracks() : filterTracks(tracks, enabledLayers(), byId("track-filter").value);
-    byId("track-count").textContent = mapReady ? list.length + " plotted" : tracks.length + " reported";
+    const list = filteredTracks();
+    const connected = gameSnapshot()?.state?.player_count;
+    const missing = Number.isInteger(connected) ? Math.max(0, connected - counts.player) : 0;
+    const native = list.filter(track => track.native).length;
+    byId("track-count").textContent = (mapReady ? list.length + " plotted" : tracks.length + " reported")
+      + (missing && !mapMismatch() ? " · " + missing + " player" + (missing === 1 ? "" : "s") + " unlocated" : "")
+      + (native ? " · " + native + " native" : "");
     byId("roster-count").textContent = list.length + " / " + tracks.length;
     const picker = byId("track-picker");
     picker.replaceChildren(new Option("Choose a track", ""), ...list.map(t => new Option(KINDS[t.kind] + " · " + t.name, t.key)));
     if (selection && !tracks.some(t => t.key === selection)) selection = "";
     picker.value = list.some(t => t.key === selection) ? selection : "";
     picker.disabled = !list.length;
-    byId("focus").disabled = !mapReady || !list.some(t => t.kind === "player");
+    byId("focus").disabled = !mapReady || !counts.player;
 
     const roster = byId("track-roster");
+    const focusedTrack = roster.contains(document.activeElement) ? document.activeElement.dataset.track : "";
+    let focusedRow;
     const rows = list.slice(0, 60).map(track => {
       const li = document.createElement("li");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "track-row-btn";
-      btn.dataset.selected = String(track.key === selection);
+      btn.dataset.selected = String(Boolean(tactics?.isSelected(track.key)));
       btn.dataset.track = track.key;
+      btn.setAttribute("aria-pressed", btn.dataset.selected);
+      if (track.key === focusedTrack) focusedRow = btn;
       const left = document.createElement("span");
       left.className = "track-row-main";
       const sw = node("span", "", "swatch " + track.kind);
@@ -772,6 +1061,7 @@
       return li;
     });
     roster.replaceChildren(...rows);
+    if (focusedTrack) (focusedRow || picker).focus({preventScroll: true});
     renderInspector();
   }
 
@@ -788,8 +1078,14 @@
   }
 
   function focusPlayers() {
-    const players = visibleTracks().filter(track => track.kind === "player");
+    const players = tracks.filter(track => track.kind === "player");
     if (!players.length || !mapReady) return;
+    if (visibleTracks().filter(track => track.kind === "player").length !== players.length) {
+      layerInputs.find(input => input.dataset.layer === "player").checked = true;
+      byId("track-filter").value = "";
+      byId("track-mobility").value = "all";
+      syncTracksAndMap();
+    }
     const span = activeTerrain.size_m || WORLD;
     const xs = players.map(t => t.x), ys = players.map(t => t.y);
     const [left, right, top, bottom] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
@@ -841,7 +1137,9 @@
     badge.dataset.state = state;
     textEl.textContent = labelText;
     ageEl.textContent = ageText;
-    byId("marker-layer").dataset.stale = String(state === "stale" || state === "offline" || state === "misconfigured");
+    const stale = String(state === "stale" || state === "offline" || state === "misconfigured");
+    byId("marker-layer").dataset.stale = stale;
+    byId("heading-layer").dataset.stale = stale;
   }
 
   function renderWriteTargetState() {
@@ -855,14 +1153,14 @@
       labelEl.textContent = "Write target: none selected";
       stateEl.textContent = "Unavailable";
       banner.dataset.blocked = "true";
-      chatBadge.textContent = "Advisory only";
+      chatBadge.textContent = "No game selected";
       return;
     }
 
     const reach = currentSnap?.reachability;
     const blocked = !game.configured || reach === "unreachable" || reach === "auth_error";
     labelEl.textContent = "Write target: " + game.name + " (" + game.id + ")";
-    chatBadge.textContent = "Advisory · " + game.name;
+    chatBadge.textContent = game.name;
     banner.dataset.blocked = String(blocked);
     stateEl.className = "badge " + (blocked ? "err" : "ok");
     stateEl.textContent = !game.configured ? "Misconfigured"
@@ -953,7 +1251,7 @@
       addStat("Weather", [clean(f?.weather), formatTime(f?.time_of_day)].filter(Boolean).join(" ") || "—");
       addStat("Model", clean(f?.model) || clean(f?.llm_provider) || "—");
       addStat("Cmds Exec", f?.commands_executed !== null && f?.commands_executed !== undefined ? String(f.commands_executed) : "—");
-      addStat("Server FPS", Number.isFinite(f?.server_fps) ? String(Math.round(f.server_fps)) : "—");
+      addStat("Reported FPS", state === "live" && Number.isFinite(f?.server_fps) ? String(Math.round(f.server_fps)) : "—");
       card.append(dl);
 
       const foot = document.createElement("div");
@@ -970,7 +1268,12 @@
 
     tabsEl.replaceChildren(...tabNodes);
     selectEl.replaceChildren(...options);
-    if (prevSelect) selectEl.value = prevSelect;
+    if (!prevSelect) {
+      const placeholder = new Option("Choose a game", "");
+      placeholder.disabled = true;
+      selectEl.prepend(placeholder);
+    }
+    selectEl.value = prevSelect;
     fleetCards.replaceChildren(...cards);
     byId("fleet-summary-badge").textContent = games.length + " server" + (games.length === 1 ? "" : "s")
       + " · " + onlineCount + " online" + (hasPlayerCount ? " · " + totalPlayers + " players" : "");
@@ -979,7 +1282,7 @@
   function renderSelectedGame() {
     const game = currentGame();
     const health = currentSnap?.sections?.health?.ok ? currentSnap.sections.health.data : null;
-    const gameSec = currentSnap?.sections?.game?.ok ? currentSnap.sections.game.data : null;
+    const gameSec = gameSnapshot();
     const state = gameSec?.state || null;
     const activityData = currentSnap?.sections?.activity?.ok ? currentSnap.sections.activity.data : null;
     const plan = currentSnap?.sections?.plan?.ok ? currentSnap.sections.plan.data : null;
@@ -989,11 +1292,6 @@
 
     // Header title & subtitle
     byId("header-title").textContent = game ? game.name : "Tactical dashboard";
-    const fieldLink = byId("field-intelligence-link");
-    fieldLink.hidden = !game?.configured;
-    if (game?.configured) {
-      fieldLink.href = "dashboard/field-intelligence?game=" + encodeURIComponent(game.id);
-    }
     const subParts = [
       game?.scenario || clean(state?.mission_name, 80) || clean(state?.mission_id, 60),
       activeTerrain.name ? activeTerrain.name + " (" + (activeTerrain.size_m / 1000).toFixed(1) + " km)" : "",
@@ -1023,7 +1321,9 @@
       : (maxSlots ? "— / " + maxSlots : "—");
     const pSub = [];
     if (Number.isFinite(state?.mission_time_seconds) && state.mission_time_seconds > 0) pSub.push("T+" + formatDuration(state.mission_time_seconds));
-    if (Number.isFinite(state?.server_fps)) pSub.push(Math.round(state.server_fps) + " FPS");
+    if (currentSnap?.reachability === "online" && freshness(reportAge()) === "live" && Number.isFinite(state?.server_fps)) {
+      pSub.push(Math.round(state.server_fps) + " FPS reported");
+    }
     byId("kpi-players-sub").textContent = pSub.join(" · ") || (state ? "Active report" : "Awaiting SITREP");
 
     const fCount = state ? array(state.friendly_units).length : null;
@@ -1054,8 +1354,8 @@
     byId("kpi-ai-sub").textContent = [aiStateShort, latAvg, execCount].filter(Boolean).join(" · ");
 
     // Tracks & map
-    tracks = buildTracks(state, activeTerrain.size_m || WORLD);
-    renderTrackViews();
+    renderMapContext();
+    syncTracksAndMap();
     renderFreshness();
     renderWriteTargetState();
 
@@ -1172,7 +1472,8 @@
       const row = node("li");
       row.dataset.role = msg.role;
       row.append(
-        node("p", msg.role === "user" ? "You" : "Game Master (advisory)", "tag meta"),
+        node("p", msg.role === "user" ? (msg.command ? "You · Run in game" : "You")
+          : msg.queued ? "Game Master · Queued" : "Game Master", "tag meta"),
         node("p", msg.text, "wrap-text")
       );
       if (msg.role === "assistant") {
@@ -1187,6 +1488,9 @@
     const reach = currentSnap?.reachability;
     const blocked = !game?.configured || reach === "unreachable" || reach === "auth_error";
     byId("chat-send").disabled = Boolean(session?.chatting) || blocked;
+    byId("chat-run").disabled = Boolean(session?.chatting) || blocked || !liveChatMatch();
+    byId("chat-run").title = liveChatMatch() ? "Queue an action for " + (game?.name || "this game")
+      : "Waiting for a fresh game report";
     byId("chat-clear").disabled = Boolean(session?.chatting) || list.length === 0;
   }
 
@@ -1239,7 +1543,10 @@
       }
       renderSwitcherAndFleet();
     } catch {
-      // Fleet poll failure is non-fatal; selected server poll reports its own status.
+      if (active === session && id === fleetSerial) {
+        fleetById.clear();
+        renderSwitcherAndFleet();
+      }
     }
   }
 
@@ -1259,8 +1566,12 @@
       if (active !== session || serial !== switchSerial || targetId !== selectedGameId) return;
       currentSnap = snap;
       receipt = performance.now();
+      if (!sameTerrain(activeTerrain, desiredTerrain())) void configureTerrain(false);
       renderSelectedGame();
       void refreshDebug();
+      void refreshIntel();
+      if (authorVisible()) void author?.refresh();
+      void director?.refresh();
       if (snap.reachability === "online") {
         showStatus("Synced " + (currentGame()?.name || targetId) + " at " + new Date().toLocaleTimeString());
       } else {
@@ -1275,6 +1586,8 @@
           status_reason: error.message,
           sections: {health: {ok: false}, game: {ok: false}, activity: {ok: false}, plan: {ok: false}, stats: {ok: false}, metrics: {ok: false}, server: {ok: false}},
         };
+        fieldIntel = undefined;
+        intelSerial++;
         renderSelectedGame();
         showStatus("Unable to refresh " + (currentGame()?.name || targetId) + ": " + error.message, true);
       }
@@ -1296,19 +1609,28 @@
     gameAbort = new AbortController();
     switchSerial++;
     debugSerial++;
+    intelSerial++;
     selectedGameId = gameId;
+    const query = new URLSearchParams({game: gameId});
+    history.replaceState(null, "", location.pathname + "?" + query + location.hash);
     currentSnap = null;
+    fieldIntel = undefined;
     tracks = [];
     selection = "";
+    tactics?.reset();
+    author?.reset();
+    director?.reset();
     terrainSelect.value = "auto";
     byId("track-filter").value = "";
+    byId("track-mobility").value = "all";
+    byId("chat-input").value = "";
     byId("detail").textContent = "Loading raw data…";
     for (const id of ["quick-status", "operator-status", "chat-status"]) showStatus("", false, id);
     renderSwitcherAndFleet();
-    renderSelectedGame();
     if (jumpToMap && narrowMedia.matches) showMobileView("map");
-    await configureTerrain(false);
-    await refreshSelected();
+    const terrainReady = configureTerrain(false);
+    renderSelectedGame();
+    await Promise.all([terrainReady, refreshSelected()]);
   }
 
   async function queueManual(batch, button, targetStatusId, successMsg, onSuccess) {
@@ -1360,7 +1682,8 @@
       active.unlocked = true;
       games = array(discovery?.games);
       const requested = new URL(location.href).searchParams.get("game");
-      const defaultId = games.find(g => g.id === requested)?.id || discovery?.default_game_id || games[0]?.id || "";
+      const defaultId = requested === null ? (discovery?.default_game_id || games[0]?.id || "")
+        : (games.find(g => g.id === requested)?.id || "");
       if (clean(discovery?.registry_error, 200)) {
         byId("registry-banner").textContent = "Registry warning: " + clean(discovery.registry_error, 200);
         byId("registry-banner").hidden = false;
@@ -1375,7 +1698,14 @@
       byId("refresh").focus();
       timer = setInterval(() => { void refreshSelected(); }, 10000);
       fleetTimer = setInterval(() => { void refreshFleet(); }, 15000);
-      await selectGame(defaultId);
+      void loadMapProfiles(active);
+      if (defaultId) await selectGame(defaultId);
+      else {
+        renderSwitcherAndFleet();
+        renderSelectedGame();
+        setMapOverlay("Select a game to open its tactical map.");
+        showStatus(requested ? "That bookmarked game is not in the fleet. Select a server." : "No game selected.");
+      }
       void refreshFleet();
     } catch {
       if (active === session) lock("Could not unlock the dashboard. Check the middleware connection.", true);
@@ -1460,6 +1790,13 @@
       await request(active, path, "POST");
       if (active !== session) return;
       if (targetId === selectedGameId) {
+        fieldIntel = undefined;
+        intelSerial++;
+        currentSnap = null;
+        tactics?.reset();
+        author?.reset();
+        director?.reset();
+        renderSelectedGame();
         showStatus("Session data reset for " + targetName + ".", false, "operator-status");
         await refreshSelected();
       }
@@ -1474,7 +1811,7 @@
     }
   });
 
-  // Advisory Game Master chat (bound per selected game)
+  // Questions and explicit commands use the selected game's one chat transcript.
   byId("chat-form").addEventListener("submit", async event => {
     event.preventDefault();
     const active = session;
@@ -1482,24 +1819,29 @@
     if (!active?.unlocked || !targetId || active.chatting) return;
     const field = byId("chat-input");
     const question = clean(field.value, 1000);
-    if (!question) return showStatus("Enter a question.", true, "chat-status");
+    if (!question) return showStatus("Enter a message.", true, "chat-status");
+    const command = event.submitter?.value === "command";
+    const match = command ? liveChatMatch() : null;
+    if (command && !match) return showStatus("Refresh for a live match report first.", true, "chat-status");
     active.chatting = true;
     field.disabled = true;
     renderChat();
-    showStatus("Waiting for the Game Master (" + (currentGame()?.name || targetId) + ")…", false, "chat-status");
+    showStatus((command ? "Preparing an action for " : "Waiting for the Game Master on ")
+      + (currentGame()?.name || targetId) + "…", false, "chat-status");
     const path = "/api/dashboard/games/" + encodeURIComponent(targetId) + "/chat";
     try {
       const prior = currentTranscript(targetId);
       const messages = prior.slice(-4).map(item => ({role: item.role, text: item.text.slice(0, 1600)}));
       messages.push({role: "user", text: question});
-      const answer = await request(active, path, "POST", JSON.stringify({messages}));
+      const answer = await request(active, path, "POST", JSON.stringify(command ? {messages, mode: "command", match} : {messages}));
       if (active !== session) return;
-      const updated = [...prior.slice(-22), messages.at(-1),
-        {role: "assistant", text: clean(answer.reply, 3000), age: answer.report_age_seconds}];
+      const updated = [...prior.slice(-22), {...messages.at(-1), command},
+        {role: "assistant", text: clean(answer.reply, 3000), age: answer.report_age_seconds, queued: answer.queued === true}];
       transcriptsByGame.set(targetId, updated);
       if (targetId === selectedGameId) {
         field.value = "";
         showStatus("", false, "chat-status");
+        if (answer.queued) void refreshSelected();
       }
     } catch (error) {
       if (active === session && targetId === selectedGameId) showStatus(error.message, true, "chat-status");
@@ -1518,46 +1860,52 @@
     renderChat();
   });
 
-  // Map pointer, wheel, keyboard, and track interactions
-  svg.addEventListener("pointerdown", event => {
-    if (!mapReady || event.button !== 0 || drag || event.target.closest("[data-track]")) return;
-    drag = {id: event.pointerId, x: event.clientX, y: event.clientY};
-    svg.dataset.drag = "true";
-    svg.setPointerCapture(event.pointerId);
-  });
-  svg.addEventListener("pointermove", event => {
-    if (!mapReady) return;
-    if (drag?.id === event.pointerId) {
-      camera.x -= (event.clientX - drag.x) * view.metersPerPixel;
-      camera.y -= (event.clientY - drag.y) * view.metersPerPixel;
-      drag.x = event.clientX;
-      drag.y = event.clientY;
+  // The interaction module owns selection, pointer gestures, and order previews.
+  // The dashboard owns the view box and the active game's authenticated transport.
+  author = globalThis.AIWarDashboardAuthor.mount({
+    svg,
+    getState: () => {
+      const context = mapContext();
+      return {...context, active: authorVisible(), ready: context.ready && context.calibrated && Boolean(currentGame()?.configured)};
+    },
+    request: requestField,
+    scheduleDraw,
+    centerOn: point => {
+      camera = {...point, span: Math.min(camera.span, 2600)};
       scheduleDraw();
-    }
-    const span = activeTerrain.size_m || WORLD;
-    const point = pointAt(event.clientX, event.clientY);
-    setMapPosition(point.x >= 0 && point.x <= span && point.y >= 0 && point.y <= span ? point : null);
+    },
   });
-  svg.addEventListener("lostpointercapture", event => {
-    if (drag?.id === event.pointerId) drag = undefined;
-    svg.dataset.drag = "false";
+  tactics = globalThis.AIWarTacticalMap.mount({
+    svg, getState: tacticalState, pointAt, setPosition: setMapPosition, scheduleDraw,
+    panBy: (dx, dy) => {
+      camera.x -= dx * view.metersPerPixel;
+      camera.y -= dy * view.metersPerPixel;
+      scheduleDraw();
+    },
+    onSelection: key => chooseTrack(key),
+    onAuthorPoint: point => author.place(point),
+    queueOrders: queueMapOrders,
+    refreshOrders: refreshIntel,
   });
-  svg.addEventListener("pointerleave", () => setMapPosition(null));
+  director = globalThis.AIWarDashboardDirector.mount({
+    getState: () => ({
+      ...mapContext(), visible: directorVisible(), configured: Boolean(currentGame()?.configured),
+      scope: mapScope(), age: reportAge(),
+      offline: Boolean(currentSnap && (!currentSnap.sections?.game?.ok || currentSnap.reachability !== "online")),
+    }),
+    request: requestField, scheduleDraw, showStatus, node, svgNode,
+  });
+
   svg.addEventListener("wheel", event => {
     if (!mapReady) return;
     event.preventDefault();
     zoom(event.deltaY < 0 ? .82 : 1.22, event.clientX, event.clientY);
   }, {passive: false});
-  svg.addEventListener("click", event => {
-    const marker = event.target.closest("[data-track]");
-    if (marker) chooseTrack(marker.dataset.track);
-  });
   svg.addEventListener("keydown", event => {
-    if (!mapReady) return;
-    const marker = event.target.closest("[data-track]");
-    if (marker && (event.key === "Enter" || event.key === " ")) {
-      event.preventDefault();
-      return chooseTrack(marker.dataset.track);
+    if (!mapReady || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Enter" && event.target === svg && authorVisible()) {
+      if (author.place({x: camera.x, y: camera.y})) event.preventDefault();
+      return;
     }
     const pan = camera.span / 10;
     const shift = {ArrowLeft: [-pan, 0], ArrowRight: [pan, 0], ArrowUp: [0, -pan], ArrowDown: [0, pan]};
@@ -1573,28 +1921,37 @@
     event.preventDefault();
   });
 
-  byId("terrain").addEventListener("change", () => {
-    void configureTerrain(false).then(() => {
-      tracks = buildTracks(currentSnap?.sections?.game?.data?.state, activeTerrain.size_m || WORLD);
-      renderTrackViews();
-      scheduleDraw();
-    });
+  terrainSelect.addEventListener("change", () => { void configureTerrain(false); });
+  mapAppearance.addEventListener("change", renderMapContext);
+  byId("track-filter").addEventListener("input", syncTracksAndMap);
+  byId("track-mobility").addEventListener("change", syncTracksAndMap);
+  byId("open-tracks").addEventListener("click", () => {
+    showSideView("situation");
+    byId("tracks-panel").scrollIntoView({block: "nearest"});
+    byId("track-picker").focus({preventScroll: true});
   });
-  byId("track-filter").addEventListener("input", () => { renderTrackViews(); scheduleDraw(); });
-  byId("track-picker").addEventListener("change", event => chooseTrack(event.target.value, true, true));
+  byId("track-picker").addEventListener("change", event => {
+    const key = event.target.value;
+    tactics.select(key);
+    if (selection === key) chooseTrack(key, true, true);
+  });
   byId("track-roster").addEventListener("click", event => {
     const btn = event.target.closest("[data-track]");
-    if (btn) chooseTrack(btn.dataset.track, true, true);
+    if (!btn) return;
+    const key = btn.dataset.track, toggle = event.ctrlKey || event.metaKey, add = event.shiftKey;
+    tactics.select(key, {toggle, add});
+    if (!toggle && !add && selection === key) chooseTrack(key, true, true);
   });
   byId("inspector-center").addEventListener("click", () => {
     if (selection) chooseTrack(selection, true, true);
   });
-  byId("inspector-close").addEventListener("click", () => chooseTrack(""));
+  byId("inspector-close").addEventListener("click", () => tactics.select(""));
   byId("focus").addEventListener("click", focusPlayers);
   byId("zoom-in").addEventListener("click", () => zoom(.78));
   byId("zoom-out").addEventListener("click", () => zoom(1.28));
   byId("fit").addEventListener("click", fit);
-  for (const input of layerInputs) input.addEventListener("change", () => { renderTrackViews(); scheduleDraw(); });
+  for (const input of layerInputs) input.addEventListener("change", syncTracksAndMap);
+  for (const id of ["show-labels", "show-heading", "show-density"]) byId(id).addEventListener("change", scheduleDraw);
   new ResizeObserver(scheduleDraw).observe(svg);
   byId("view").addEventListener("change", () => { void refreshDebug(); });
   byId("diagnostics").addEventListener("toggle", () => { void refreshDebug(); });
@@ -1608,4 +1965,5 @@
     byId("admin-key").focus();
   });
   window.addEventListener("pagehide", () => lock());
+  byId("unlock").disabled = false;
 })();

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 import socket
 import sys
 import threading
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from hypercorn.asyncio import serve
 from hypercorn.config import Config
@@ -171,6 +173,75 @@ def test_single_game_default_discovery_and_fleet_preserved(monkeypatch, tmp_path
         assert fleet_stale["games"][0]["telemetry_state"] == "stale"
 
 
+def test_one_private_dashboard_shell_and_a_narrow_legacy_redirect(monkeypatch, tmp_path):
+    mod = _load_server_module(
+        "_mg_shell_server",
+        {
+            "GODMODE_API_KEY": HUB_ADMIN,
+            "GODMODE_GAME_API_KEY": HUB_GAME,
+            "GODMODE_STATE_DIR": str(tmp_path / "shell"),
+            "LLM_PROVIDER": "disabled",
+            "AGENTS_ENABLED": "false",
+        },
+        monkeypatch,
+    )
+    with TestClient(mod.app) as client:
+        response = client.get("/dashboard")
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        html = response.text
+        policy = response.headers["content-security-policy"]
+        nonce = re.search(r"script-src 'nonce-([A-Za-z0-9_-]+)'", policy).group(1)
+        assert f"style-src 'nonce-{nonce}'" in policy and "'unsafe-inline'" not in policy
+        assert html.count(f'nonce="{nonce}"') == 2
+        assert html.count("<script") == 1 and html.count("<style") == 1
+        source = ROOT / "middleware"
+        assets = {name: (source / name).read_text(encoding="utf-8") for name in (
+            "tactical-map.html", "tactical-map.css", "tactical-map.js",
+            "dashboard-author.html", "dashboard-author.css", "dashboard-author.js",
+            "dashboard-director.html", "dashboard-director.js", "dashboard.js")}
+        for name, text in assets.items():
+            assert html.count(text) == 1, name
+        style = html[html.index("<style"):html.index("</style>")]
+        assert assets["tactical-map.css"] in style and assets["dashboard-author.css"] in style
+        script = "\n".join(assets[name] for name in (
+            "tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard.js"))
+        assert script in html[html.index("<script"):]
+        for marker in ("GODMODE_CSP_NONCE", "GODMODE_DASHBOARD_SCRIPT", "GODMODE_TACTICAL_MAP_",
+                       "GODMODE_DASHBOARD_AUTHOR_", "GODMODE_DASHBOARD_DIRECTOR_"):
+            assert marker not in html, marker
+        for secret in (HUB_ADMIN, HUB_GAME):
+            assert secret not in html
+
+        # Public and data-free: only a well-formed id survives, registered or not.
+        for query, location in (
+            ("", "../dashboard"),
+            ("?game=primary", "../dashboard?game=primary"),
+            ("?game=not-registered_2", "../dashboard?game=not-registered_2"),
+            ("?game=primary&api_key=secret&next=//evil.test", "../dashboard?game=primary"),
+            ("?game=", "../dashboard"),
+            ("?game=Upper", "../dashboard"),
+            ("?game=a%0Ab", "../dashboard"),
+            ("?game=primary%0A", "../dashboard"),
+            ("?game=%3Cscript%3E", "../dashboard"),
+            ("?game=" + "a" * 41, "../dashboard"),
+            ("?game=one&game=two", "../dashboard"),
+        ):
+            alias = client.get("/dashboard/field-intelligence" + query, follow_redirects=False)
+            assert alias.status_code == 307, query
+            assert alias.headers["location"] == location, query
+            assert alias.headers["cache-control"] == "no-store" and alias.content == b""
+        followed = client.get("/dashboard/field-intelligence?game=primary")
+        assert str(followed.url) == "http://testserver/dashboard?game=primary"
+
+    # The relative Location keeps a mount or reverse-proxy prefix.
+    parent = FastAPI()
+    parent.mount("/middleware", mod.app)
+    with TestClient(parent) as client:
+        followed = client.get("/middleware/dashboard/field-intelligence?game=primary")
+        assert followed.status_code == 200
+        assert str(followed.url) == "http://testserver/middleware/dashboard?game=primary"
+
+
 def test_trusted_private_target_validation_rejects_public_and_metadata():
     for allowed in (
         "http://127.0.0.1:8081",
@@ -203,6 +274,41 @@ def test_trusted_private_target_validation_rejects_public_and_metadata():
     ):
         origin, err = game_registry.validate_remote_base_url(rejected)
         assert origin is None and err is not None, rejected
+
+
+def test_parallel_fleet_reads_are_bounded_per_peer():
+    async def check():
+        release_a, full_a = asyncio.Event(), asyncio.Event()
+        in_flight_a = peak_a = 0
+
+        async def handle(request):
+            nonlocal in_flight_a, peak_a
+            if request.url.port == 18001:
+                in_flight_a += 1
+                peak_a = max(peak_a, in_flight_a)
+                if in_flight_a == 3:
+                    full_a.set()
+                try:
+                    await release_a.wait()
+                finally:
+                    in_flight_a -= 1
+            return httpx.Response(200, json={"ok": True})
+
+        manager = game_registry.RegistryManager(lambda _: httpx.MockTransport(handle))
+        terrain = game_registry.TerrainConfig("arland", "Arland", 4096, "arland", 500)
+        a, b = (game_registry.GameEntry(str(port), "peer", "remote", False, "", terrain, None,
+                                       f"http://127.0.0.1:{port}", PEER_ADMIN) for port in (18001, 18002))
+        reads = [asyncio.create_task(manager.remote_request(a, "GET", "/api/health")) for _ in range(7)]
+        try:
+            await asyncio.wait_for(full_a.wait(), 2)
+            assert (await asyncio.wait_for(manager.remote_request(b, "GET", "/api/health"), 2))[0] == 200
+            assert peak_a == 3
+        finally:
+            release_a.set()
+            await asyncio.gather(*reads)
+        assert peak_a == 3
+
+    asyncio.run(check())
 
 
 def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch, tmp_path):
@@ -370,8 +476,10 @@ def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch
                 "kind": "hold_zone", "title": "Arland fixture objective", "briefing": "Hold this point.",
                 "faction": "US", "x": 2506, "z": 2267, "radius_m": 15, "duration_s": 10, "timeout_s": 90,
             }}
-            shell = hub_client.get("/dashboard/field-intelligence")
-            assert shell.status_code == 200 and "Field intelligence" in shell.text
+            alias = hub_client.get("/dashboard/field-intelligence?game=arland", follow_redirects=False)
+            assert alias.status_code == 307 and alias.headers["location"] == "../dashboard?game=arland"
+            shell = hub_client.get("/dashboard/field-intelligence?game=arland")
+            assert shell.status_code == 200 and str(shell.url).endswith("/dashboard?game=arland")
             assert PEER_ADMIN not in shell.text and peer_server.url not in shell.text
             assert "nonce-" in shell.headers["Content-Security-Policy"]
             assert hub_client.get(field_path + "content", headers=HUB_GAME_HEADER).status_code == 401
@@ -383,6 +491,72 @@ def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch
             assert [draft["node"]["title"] for draft in peer_drafts] == ["Arland fixture objective"]
             assert hub_client.get("/api/dashboard/games/everon/field/content",
                                   headers=HUB_ADMIN_HEADER).json()["drafts"] == []
+
+            # Map orders, single and batched, reach only the selected game's report reply.
+            squad = {"unit_type": "infantry_squad", "strength": 4, "position": [1900, 18, 1750]}
+            # No players, so the peer's stub model is not asked for commands of its own.
+            arland_report = {**arland_sitrep, "player_count": 0, "players": [], "friendly_units": [
+                {**squad, "unit_id": "ar-1"}, {**squad, "unit_id": "ar-2"}],
+                "dynamic_world": {
+                    "version": 1, "terrain_id": "arland", "scenario_id": "conflict", "session_id": "ar-match",
+                    "bounds": {"min_x": 0, "min_z": 0, "max_x": 4096, "max_z": 4096}, "revision": 0, "nodes": []}}
+
+            def peer_report():
+                response = httpx.post(f"{peer_server.url}/api/game-master", headers=PEER_GAME_HEADER,
+                                      json=arland_report, timeout=5)
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            peer_report()
+            batch = {"session_id": "ar-match", "terrain_id": "arland", "group_ids": ["ar-1", "ar-2"],
+                     "order": "defend", "x": 2000, "z": 1800}
+            orders_path = field_path + "orders"
+            for headers in ({}, HUB_GAME_HEADER, PEER_ADMIN_HEADER, PEER_GAME_HEADER):
+                assert hub_client.post(orders_path, headers=headers, json=batch).status_code == 401
+            assert hub_client.post("/api/dashboard/games/unknown-id/field/orders",
+                                   headers=HUB_ADMIN_HEADER, json=batch).status_code == 404
+            assert hub_client.post("/api/dashboard/games/untrusted-host/field/orders",
+                                   headers=HUB_ADMIN_HEADER, json=batch).status_code == 503
+            assert hub_client.post("/api/dashboard/games/wrong-key/field/orders",
+                                   headers=HUB_ADMIN_HEADER, json=batch).status_code == 502
+            assert hub_client.post("/api/dashboard/games/offline-srv/field/orders",
+                                   headers=HUB_ADMIN_HEADER, json=batch).status_code == 502
+            assert hub_client.post(orders_path, headers=HUB_ADMIN_HEADER, content=b" " * 8193).status_code == 413
+            # The local game does not have the peer's match or groups.
+            assert hub_client.post("/api/dashboard/games/everon/field/orders",
+                                   headers=HUB_ADMIN_HEADER, json=batch).status_code == 409
+            mixed = hub_client.post(orders_path, headers=HUB_ADMIN_HEADER,
+                                    json={**batch, "group_ids": ["ar-1", "ev-opfor-1"]})
+            assert mixed.status_code == 409
+            assert mixed.json() == {"detail": "That group is not available in the latest Core report."}
+            assert hub_client.post(orders_path, headers=HUB_ADMIN_HEADER,
+                                   json={**batch, "group_ids": []}).status_code == 422
+            assert hub_client.get(field_path + "intel", headers=HUB_ADMIN_HEADER).json()["orders"] == []
+            queued = hub_client.post(orders_path, headers=HUB_ADMIN_HEADER, json=batch)
+            assert queued.status_code == 200, queued.text
+            assert [row["group_id"] for row in queued.json()["orders"]] == ["ar-1", "ar-2"]
+            assert hub_client.post(orders_path, headers=HUB_ADMIN_HEADER, json=batch).status_code == 409
+            assert hub_client.get("/api/dashboard/games/everon/field/intel",
+                                  headers=HUB_ADMIN_HEADER).json()["orders"] == []
+            assert hub_client.get("/api/pending-commands", headers=HUB_GAME_HEADER).json() == EMPTY_BATCH
+            assert [(command["unit_id"], command["command_type"]) for command in peer_report()["commands"]] == [
+                ("ar-1", "defend"), ("ar-2", "defend")]
+            assert [row["state"] for row in hub_client.get(
+                field_path + "intel", headers=HUB_ADMIN_HEADER).json()["orders"]] == ["dispatched", "dispatched"]
+
+            # Director mode is an admin-only action on the selected game.
+            director_write = {"action": "set_mode", "mode": "observe"}
+            assert hub_client.post(field_path + "director-action", headers=HUB_GAME_HEADER,
+                                   json=director_write).status_code == 401
+            assert hub_client.post(field_path + "director-action", headers=HUB_ADMIN_HEADER,
+                                   json=director_write).json()["mode"] == "observe"
+            peer_director = hub_client.get(field_path + "director", headers=HUB_ADMIN_HEADER)
+            assert peer_director.status_code == 200 and peer_director.json()["mode"] == "observe"
+            assert hub_client.get("/api/dashboard/games/everon/field/director",
+                                  headers=HUB_ADMIN_HEADER).json()["mode"] == "off"
+            assert hub_client.get(field_path + "director-replay", headers=HUB_ADMIN_HEADER).json() == {
+                "schema_version": 1, "frames": [],
+            }
 
             # Writes to Arland ONLY affect Arland, never Everon!
             write_ar = hub_client.post(
@@ -460,8 +634,21 @@ def test_packaging_and_docker_include_paths_match_dashboard_assets():
         "server.py",
         "auth.py",
         "game_registry.py",
+        "match_director.py",
+        "director_choice.py",
         "dashboard.html",
         "dashboard.js",
+        "dashboard-author.css",
+        "dashboard-author.html",
+        "dashboard-author.js",
+        "tactical-map.css",
+        "tactical-map.html",
+        "tactical-map.js",
+        "dashboard-director.html",
+        "dashboard-director.js",
+        "director_choice.py",
+        "match_director.py",
+        "operator_chat_actions.py",
         "everon-map.jpg",
         "everon-map.NOTICE.md",
     )
@@ -469,6 +656,11 @@ def test_packaging_and_docker_include_paths_match_dashboard_assets():
         assert name in dockerfile, f"Missing {name} in middleware/Dockerfile"
         assert f"!{name}" in dockerignore, f"Missing !{name} in middleware/.dockerignore"
         assert f'"middleware/{name}"' in packager_text, f"Missing middleware/{name} in scripts/package_release.py"
+        assert (ROOT / "middleware" / name).is_file(), f"Missing middleware/{name}"
+
+    # The old address only redirects, so its page assets no longer ship.
+    for name in ("field-intelligence.html", "field-intelligence.js"):
+        assert name not in dockerfile and name not in dockerignore and name not in packager_text
 
     assert '"middleware/games.example.json"' in packager_text
     assert (ROOT / "middleware" / "games.example.json").is_file()

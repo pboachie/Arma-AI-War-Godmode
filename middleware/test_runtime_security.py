@@ -209,6 +209,21 @@ def test_bad_sitrep_is_not_persisted_and_limits_are_applied(runtime):
     assert not module._REPLAY_DIR.exists()
 
 
+@pytest.mark.parametrize("objective_key", ["objective", "current_objective"])
+def test_long_objective_does_not_discard_authenticated_sitrep(runtime, objective_key):
+    module = runtime()
+    objective = "Secure the next sector. " * 40
+    with TestClient(module.app) as client:
+        report = {"mission_id": "long-objective", "mission_time_seconds": 30, objective_key: objective}
+        response = client.post("/api/game-master", headers=GAME_HEADER, json=report)
+        assert response.status_code == 200
+        state = client.get("/api/game-state", headers=ADMIN_HEADER).json()["state"]
+        assert state is not None
+        assert state["objective"] == objective[:512]
+        assert state["mission_time_seconds"] == 30
+        assert client.get("/api/health", headers=ADMIN_HEADER).json()["parse_failures"] == 0
+
+
 def test_opt_in_replay_rotates_and_bounds_reports(runtime, monkeypatch):
     module = runtime(record_replays=True)
     monkeypatch.setattr(module, "_REPLAY_BYTES_PER_FILE", 256)
@@ -739,6 +754,62 @@ def test_operator_chat_is_admin_only_grounded_and_advisory(runtime, monkeypatch)
         assert failure.status_code == 502 and "private-provider-error" not in failure.text
         monkeypatch.setattr(server, "_circuit_open_until", time.time() + 60)
         assert client.post(path, headers=ADMIN_HEADER, json=body).status_code == 503
+
+
+def test_chat_commands_dispatch_only_to_the_selected_live_match(runtime):
+    server = runtime()
+    path = "/api/dashboard/chat"
+    match = {"mission_id": "chat-match"}
+    command = {"messages": [{"role": "user", "text": "Set time to 21:30"}], "mode": "command", "match": match}
+    with TestClient(server.app) as client:
+        assert client.post(path, headers=GAME_HEADER, json=command).status_code == 401
+        assert client.post(path, headers=ADMIN_HEADER, json=command).status_code == 409
+
+        def report(mission):
+            response = client.post("/api/game-master", headers=GAME_HEADER, json={"mission_id": mission})
+            assert response.status_code == 200
+            return response.json()
+
+        assert report("chat-match") == EMPTY_BATCH
+        assert "server_fps" not in client.get("/api/game-state", headers=ADMIN_HEADER).json()["state"]
+        assert client.post(path, headers=ADMIN_HEADER, json={**command, "mode": "ask"}).status_code == 503
+        assert client.post(path, headers=ADMIN_HEADER, json=command).json()["queued"] is True
+        assert client.get("/api/pending-commands", headers=GAME_HEADER).json() == EMPTY_BATCH
+        assert report("chat-match") == {**EMPTY_BATCH, "time_override": 21.5}
+        command["messages"][0]["text"] = "Start the caos"
+        queued = client.post(path, headers=ADMIN_HEADER, json=command).json()
+        assert queued["queued"] is True and "storm" in queued["reply"]
+        assert report("other-match") == EMPTY_BATCH
+        assert not server.pending_manual_commands
+        assert server.command_log[-1]["source"] == "operator_chat"
+        assert client.post(path, headers=ADMIN_HEADER, json=command).status_code == 409
+
+
+def test_model_chat_emits_only_typed_actions_and_rechecks_the_match(runtime, monkeypatch):
+    server = runtime()
+    path = "/api/dashboard/chat"
+    command = {"messages": [{"role": "user", "text": "Make it a little foggier"}],
+               "mode": "command", "match": {"mission_id": "fake-match"}}
+    latest = {"timestamp": time.time(), "state": {"mission_id": "fake-match", "weather_controls_available": True}}
+    server.game_history.append(latest)
+    invoke = AsyncMock(return_value=SimpleNamespace(content='{"action":"weather","value":"Foggy"}'))
+    monkeypatch.setattr(server, "_llm_enabled", lambda: True)
+    monkeypatch.setattr(server, "_get_llm", lambda: object())
+    monkeypatch.setattr(server, "_invoke_llm_with_retry", invoke)
+    with TestClient(server.app) as client:
+        assert client.post(path, headers=ADMIN_HEADER, json=command).json()["queued"] is True
+        assert server.pending_manual_commands.pop()["weather_command"] == "Foggy"
+        invoke.return_value = SimpleNamespace(content='{"action":"weather","value":"Foggy","extra":"untrusted"}')
+        assert client.post(path, headers=ADMIN_HEADER, json=command).status_code == 502
+        assert not server.pending_manual_commands
+
+        async def match_changed(*_args, **_kwargs):
+            server.game_history.append({**latest, "state": {"mission_id": "another-match"}})
+            return SimpleNamespace(content='{"action":"weather","value":"Foggy"}')
+
+        invoke.side_effect = match_changed
+        assert client.post(path, headers=ADMIN_HEADER, json=command).status_code == 409
+        assert not server.pending_manual_commands
 
 
 def test_fast_pickup_claims_only_finalized_game_batches_once(runtime, monkeypatch):

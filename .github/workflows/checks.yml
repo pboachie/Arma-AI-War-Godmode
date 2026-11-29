@@ -35,8 +35,8 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r middleware/requirements.txt -r tests/requirements.txt
           python -m pip check
           python -m unittest discover -s tests
-          python -m pytest -q middleware/test_runtime_security.py middleware/test_side_operations.py middleware/test_multi_game_dashboard.py middleware/test_dynamic_world.py middleware/test_intel_orders.py
-          node --test tests/test_tactical_dashboard.cjs tests/test_field_intelligence.cjs
+          python -m pytest -q middleware/test_runtime_security.py middleware/test_side_operations.py middleware/test_multi_game_dashboard.py middleware/test_dynamic_world.py middleware/test_intel_orders.py middleware/test_match_director.py middleware/test_match_director_qualification.py
+          node --test tests/test_*.cjs
           for script in scripts/bootstrap-release.sh scripts/bootstrap-vps.sh scripts/install-vps.sh middleware/start.sh scripts/stop.sh; do
             bash -n "$script"
           done
@@ -72,22 +72,31 @@ jobs:
       - name: Install from the release bundle and confirm the private defaults
         working-directory: ${{ runner.temp }}/release-smoke
         run: |
-          chmod 0600 middleware/server.py middleware/game_registry.py middleware/dashboard.html middleware/dashboard.js middleware/everon-map.jpg
+          chmod 0600 middleware/server.py middleware/game_registry.py middleware/dashboard.html middleware/dashboard.js middleware/tactical-map.js middleware/dashboard-author.html middleware/everon-map.jpg
           bash scripts/install-vps.sh
           test "$(docker compose --env-file middleware/.env port middleware 8000)" = '127.0.0.1:8080'
           test "$(curl -fsS http://127.0.0.1:8080/health)" = '{"status":"ok"}'
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/health)" = 401
           docker compose --env-file middleware/.env exec -T middleware python -c 'import os; assert os.getuid() == 10001 and os.environ["GODMODE_RECORD_REPLAYS"] == "false"'
           docker compose --env-file middleware/.env exec -T middleware python - <<'PY'
-          import hashlib, os, urllib.request
+          import hashlib, os, re, urllib.request
 
           origin = "http://127.0.0.1:8000"
-          with urllib.request.urlopen(origin + "/dashboard", timeout=5) as response:
-              html = response.read().decode()
-              assert "Chat with the Game Master" in html and "GODMODE_DASHBOARD_SCRIPT" not in html
-          with urllib.request.urlopen(origin + "/dashboard/field-intelligence", timeout=5) as response:
-              html = response.read().decode()
-              assert "Field intelligence" in html and "GODMODE_DASHBOARD_SCRIPT" not in html
+          def shell(path):
+              with urllib.request.urlopen(origin + path, timeout=5) as response:
+                  assert response.headers["Cache-Control"] == "no-store"
+                  assert "nonce-" in response.headers["Content-Security-Policy"]
+                  # Every request has its own nonce; compare the rest of the document.
+                  return response.url, re.sub(r'nonce="[^"]+"', "", response.read().decode())
+
+          _, html = shell("/dashboard")
+          assert "Chat with the Game Master" in html
+          for marker in ("GODMODE_DASHBOARD_SCRIPT", "GODMODE_CSP_NONCE", "GODMODE_TACTICAL_MAP_",
+                         "GODMODE_DASHBOARD_AUTHOR_"):
+              assert marker not in html, marker
+          # The old address redirects, so there is only one shell to maintain.
+          url, alias = shell("/dashboard/field-intelligence?game=primary")
+          assert url == origin + "/dashboard?game=primary" and alias == html
           headers = {"X-API-Key": os.environ["GODMODE_API_KEY"]}
           map_request = urllib.request.Request(origin + "/api/dashboard/maps/everon", headers=headers)
           with urllib.request.urlopen(map_request, timeout=5) as response:

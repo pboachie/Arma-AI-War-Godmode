@@ -608,6 +608,8 @@ class RegistryManager:
         self._cache_key: tuple[Any, ...] | None = None
         self._cached: GameRegistry | None = None
         self._transport_factory = transport_factory
+        self._remote_loop = None
+        self._remote_slots: dict[str, asyncio.Semaphore] = {}
 
     def _env_signature(self) -> tuple[Any, ...]:
         games_file = os.getenv("GODMODE_GAMES_FILE", "").strip()
@@ -678,8 +680,17 @@ class RegistryManager:
         if custom_transport is not None:
             client_kwargs["transport"] = custom_transport
 
+        loop = asyncio.get_running_loop()
+        if self._remote_loop is not loop:
+            self._remote_loop = loop
+            self._remote_slots = {}
+        # Fleet, selected snapshot and tactical panels can refresh together.
+        # Bound that fan-out per peer so a slow instance does not starve others.
+        slots = self._remote_slots.get(entry.base_url)
+        if slots is None:
+            slots = self._remote_slots[entry.base_url] = asyncio.Semaphore(3)
         try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
+            async with asyncio.timeout(timeout), slots, httpx.AsyncClient(**client_kwargs) as client:
                 async with client.stream(method, path, headers=headers, content=body) as resp:
                     if 300 <= resp.status_code < 400:
                         return 502, None, "Upstream redirect rejected"
@@ -689,7 +700,7 @@ class RegistryManager:
                             return 502, None, "Upstream response exceeded size limit"
                         buf.extend(chunk)
                     status = resp.status_code
-        except httpx.TimeoutException:
+        except (TimeoutError, httpx.TimeoutException):
             return 504, None, "Target middleware timed out"
         except httpx.HTTPError:
             return 502, None, "Target middleware is unreachable"

@@ -76,6 +76,42 @@ def node_report(draft, state, progress=0):
     return {"node_id": draft["node_id"], "state": state, "progress_pct": progress}
 
 
+def test_start_the_caos_creates_one_queued_native_hold_without_a_model(dynamic_app):
+    world = report("arland", "chat-world")
+    body = {"messages": [{"role": "user", "text": "Start the caos"}], "mode": "command",
+            "match": {"mission_id": "legacy-mission", "dynamic_session_id": "chat-world"}}
+    with TestClient(dynamic_app().app) as client:
+        assert sitrep(client, world) == EMPTY_BATCH
+        chat = "/api/dashboard/games/primary/chat"
+        response = post(client, chat, body)
+        assert response.status_code == 200, response.text
+        assert response.json()["queued"] is True
+        assert post(client, chat, body).json()["queued"] is False
+        draft, = snapshot(client)["drafts"]
+        assert draft["node"]["kind"] == "hold_zone" and draft["node"]["title"].startswith("Chaos")
+        assert draft["delivery"]["state"] == "queued"
+        sync = sitrep(client, world)["dynamic_world_sync"]
+        assert sync["node_id"] == draft["node_id"]
+        applied = report("arland", "chat-world", revision=sync["revision"],
+                         nodes=[node_report(draft, "active", 25)], ack=receipt(sync))
+        sitrep(client, applied)
+        assert snapshot(client)["drafts"][0]["runtime"]["state"] == "active"
+
+
+def test_chat_does_not_save_an_extra_hold_when_the_current_slots_are_reserved(dynamic_app):
+    world = report("arland", "chat-full")
+    with TestClient(dynamic_app().app) as client:
+        assert sitrep(client, world) == EMPTY_BATCH
+        existing = save(client, "arland", title="Already queued hold")
+        assert action(client, existing, "activate", "chat-full").json()["status"] == "queued"
+        result = post(client, "/api/dashboard/chat", {
+            "messages": [{"role": "user", "text": "Start the chaos"}], "mode": "command",
+            "match": {"mission_id": "legacy-mission", "dynamic_session_id": "chat-full"},
+        }).json()
+        assert result["queued"] is False and "hold slots" in result["reply"]
+        assert [draft["node_id"] for draft in snapshot(client)["drafts"]] == [existing["node_id"]]
+
+
 def test_maps_and_author_routes_are_admin_only(dynamic_app):
     with TestClient(dynamic_app().app) as client:
         for path in (REGISTRY, CONTENT, CONTENT + "/secrets"):

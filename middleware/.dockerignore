@@ -32,3 +32,7 @@
 !director_choice.py
 !match_director.py
 !operator_chat_actions.py
+!placeables.py
+!dashboard-placeables.html
+!dashboard-placeables.css
+!dashboard-placeables.js

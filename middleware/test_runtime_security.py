@@ -209,6 +209,21 @@ def test_bad_sitrep_is_not_persisted_and_limits_are_applied(runtime):
     assert not module._REPLAY_DIR.exists()
 
 
+@pytest.mark.parametrize("objective_key", ["objective", "current_objective"])
+def test_long_objective_does_not_discard_authenticated_sitrep(runtime, objective_key):
+    module = runtime()
+    objective = "Secure the next sector. " * 40
+    with TestClient(module.app) as client:
+        report = {"mission_id": "long-objective", "mission_time_seconds": 30, objective_key: objective}
+        response = client.post("/api/game-master", headers=GAME_HEADER, json=report)
+        assert response.status_code == 200
+        state = client.get("/api/game-state", headers=ADMIN_HEADER).json()["state"]
+        assert state is not None
+        assert state["objective"] == objective[:512]
+        assert state["mission_time_seconds"] == 30
+        assert client.get("/api/health", headers=ADMIN_HEADER).json()["parse_failures"] == 0
+
+
 def test_opt_in_replay_rotates_and_bounds_reports(runtime, monkeypatch):
     module = runtime(record_replays=True)
     monkeypatch.setattr(module, "_REPLAY_BYTES_PER_FILE", 256)

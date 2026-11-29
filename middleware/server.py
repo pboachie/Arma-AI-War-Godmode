@@ -863,6 +863,13 @@ class GameSitrep(SitrepModel):
     director_runtime: DirectorRuntime | None = None
     native_ai_tracks: list[NativeAITrack] | None = Field(default=None, max_length=MAX_NATIVE_AI_TRACKS)
 
+    @field_validator("objective", mode="before")
+    @classmethod
+    def bound_objective(cls, value):
+        # Some scenarios concatenate task descriptions here. Keep the existing
+        # text bound without losing the rest of an otherwise valid report.
+        return value[:cls.model_config["str_max_length"]] if isinstance(value, str) else value
+
     @field_validator("mission_state", mode="before")
     @classmethod
     def validate_mission_state(cls, value):

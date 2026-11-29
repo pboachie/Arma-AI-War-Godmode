@@ -50,7 +50,7 @@
   }
 
   function scopedNativeAI(intel, scope, terrain, age, offline = false) {
-    const live = intel?.live;
+    const live = intel?.native_live ?? intel?.live;
     return scope?.calibrated === true && live?.session_id && live.session_id === scope.session_id
       && live.terrain_id === scope.terrain_id && scope.terrain_id === terrain && freshness(age, offline) === "live"
       ? array(intel.native_ai_tracks) : [];
@@ -344,12 +344,16 @@
   const currentTranscript = (id = selectedGameId) => transcriptsByGame.get(id) || [];
   const gameSnapshot = () => currentSnap?.sections?.game?.ok ? currentSnap.sections.game.data : null;
   const mapScope = () => gameSnapshot()?.map_scope;
+  const nativeMapScope = () => gameSnapshot()?.native_map_scope;
   const reportedTerrainId = () => mapScope()?.calibrated === true && isBuiltinTerrain(mapScope().terrain_id)
     ? mapScope().terrain_id : "";
+  // Native scope can calibrate drawing, but never activates authoring or orders.
+  const displayTerrainId = () => reportedTerrainId() || (nativeMapScope()?.calibrated === true
+    && isBuiltinTerrain(nativeMapScope().terrain_id) ? nativeMapScope().terrain_id : "");
   const desiredTerrain = () => {
     const game = currentGame();
     const hint = !game || game.kind === "local" ? defaultTerrainHint : "";
-    return terrainConfigFor(game, terrainSelect.value, hint, reportedTerrainId());
+    return terrainConfigFor(game, terrainSelect.value, hint, displayTerrainId());
   };
   const sameTerrain = (a, b) => a.id === b.id && a.basemap === b.basemap && a.size_m === b.size_m
     && a.grid_step_m === b.grid_step_m;
@@ -357,7 +361,7 @@
   const directorVisible = () => Boolean(session?.unlocked && !byId("view-director").hidden);
 
   function mapMismatch() {
-    const expected = reportedTerrainId() || currentGame()?.terrain?.id;
+    const expected = displayTerrainId() || currentGame()?.terrain?.id;
     return isBuiltinTerrain(expected) && Boolean(activeTerrain.id) && activeTerrain.id !== expected ? expected : "";
   }
 
@@ -667,7 +671,8 @@
   }
 
   function syncTracksAndMap(panels = true) {
-    const native = scopedNativeAI(fieldIntel, mapScope(), activeTerrain.id, reportAge(), currentSnap?.reachability !== "online");
+    const scope = fieldIntel?.native_live ? nativeMapScope() : mapScope();
+    const native = scopedNativeAI(fieldIntel, scope, activeTerrain.id, reportAge(), currentSnap?.reachability !== "online");
     tracks = mapMismatch() ? [] : buildTracks(gameSnapshot()?.state, activeTerrain.size_m, native);
     tactics?.refresh();
     renderTrackViews();

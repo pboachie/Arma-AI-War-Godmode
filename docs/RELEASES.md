@@ -20,6 +20,12 @@ Use the published bootstrap or extract the VPS archive and run `bash scripts/ins
 
 New releases contain no Workbench source or Workshop addon. Older release assets and Git history are unchanged. [Install the Workshop addon](ADDON_SETUP.md)
 
+## Stage one coordinated release
+
+Create a feature integration branch from current `main` and target the work's PRs there. Run checks on the combined branch, then open one PR from the feature branch to `main`. The individual feature merges don't publish a release. The one merge to `main` triggers the public middleware package.
+
+When the feature also changes Core, qualify its private pack with the exact middleware candidate before promoting the bundle. Publish the verified Core pack to its existing Workshop listing as part of the same release window. GitHub Actions publishes middleware only and does not upload the Workshop pack.
+
 ## Retry a failed release
 
 Rerun the failed workflow on GitHub to reuse the same version and commit. If an upload failed, the release may have a tag or a draft but is not published until GitHub confirms all asset digests. A rerun can finish that draft. It does not move an existing tag or overwrite a published release. If the stored workflow artifact expired, rerun all jobs so the packages are rebuilt and tested. If a tag points to a different commit, investigate the conflict and leave the existing tag in place.

@@ -40,7 +40,7 @@ from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 from dynamic_world import ContentError, DraftAction, DraftSave, DraftSuggestion, DynamicWorld, DynamicWorldReport, LIVE_SECONDS, suggest_draft
 from director_choice import DIRECTOR_PROMPT
-from intel_orders import MAX_NATIVE_AI_TRACKS, IntelOrders, MapOrder, MapOrders, NativeAITrack
+from intel_orders import MAX_NATIVE_AI_TRACKS, CoreMapIntel, IntelOrders, MapOrder, MapOrders, NativeAITrack
 from match_director import DirectorAction, DirectorRuntime, MatchDirector, SECTORS
 from operator_chat_actions import Broadcast, Chaos, COMMAND_PROMPT, EXAMPLES, Hold, NoAction, OperatorAction, SetClock, SetWeather, Waypoint, quick_action
 from side_operations import (
@@ -862,6 +862,7 @@ class GameSitrep(SitrepModel):
     dynamic_world: DynamicWorldReport | None = None
     director_runtime: DirectorRuntime | None = None
     native_ai_tracks: list[NativeAITrack] | None = Field(default=None, max_length=MAX_NATIVE_AI_TRACKS)
+    core_map_intel: CoreMapIntel | None = None
 
     @field_validator("objective", mode="before")
     @classmethod
@@ -901,7 +902,7 @@ class GameSitrep(SitrepModel):
                 result[field] = [entry for entry in item[-32:] if text_field(entry)]
         return result or None
 
-    @field_validator("side_operations", "dynamic_world", "director_runtime", "native_ai_tracks", mode="wrap")
+    @field_validator("side_operations", "dynamic_world", "director_runtime", "native_ai_tracks", "core_map_intel", mode="wrap")
     @classmethod
     def validate_optional_extension(cls, value, handler):
         try:
@@ -4459,7 +4460,29 @@ async def _fallback_call(user_message: str, history: InMemoryChatMessageHistory,
         return _emergency_fallback_response(game_state)
 
 
-def _validate_command_batch(data: dict) -> dict:
+_VEHICLE_PREFAB_PATH = re.compile(r"\{[0-9a-fA-F]{16}\}([A-Za-z0-9_./ -]+[.][eE][tT])")
+_VEHICLE_CATALOG_NAME = re.compile(r"[A-Za-z0-9_ .()'&-]{1,128}")
+
+
+def _operator_vehicle_selector(value: str) -> str | None:
+    """Preserve a name or path for Core to resolve from its own loaded resources."""
+    value = value.strip()
+    prefix = "prefab:" if value.startswith("prefab:") else ""
+    if prefix or value.startswith("{"):
+        resource = value[len(prefix):].strip()
+        match = _VEHICLE_PREFAB_PATH.fullmatch(resource) if len(resource) <= 256 else None
+        if match and all(part.strip() == part and part not in ("", ".", "..")
+                         for part in match[1].split("/")):
+            return prefix + resource
+    else:
+        prefix = "catalog:" if value.startswith("catalog:") else ""
+        name = value[len(prefix):].strip()
+        if _VEHICLE_CATALOG_NAME.fullmatch(name):
+            return prefix + name
+    return None
+
+
+def _validate_command_batch(data: dict, *, allow_operator_vehicle_selectors: bool = False) -> dict:
     if not isinstance(data, dict):
         return empty_response()
     raw_commands = data.get("commands")
@@ -4500,8 +4523,12 @@ def _validate_command_batch(data: dict) -> dict:
             cmd["parameters"] = "ussr_rifle_squad"
 
         if ct == "spawn_vehicle":
-            cmd["parameters"] = _normalize_spawn_parameter(cmd["parameters"])
-            if cmd["parameters"] not in SUPPORTED_VEHICLE_TYPES:
+            stock_alias = _normalize_spawn_parameter(cmd["parameters"])
+            if stock_alias in SUPPORTED_VEHICLE_TYPES:
+                cmd["parameters"] = stock_alias
+            elif allow_operator_vehicle_selectors and (selector := _operator_vehicle_selector(cmd["parameters"])):
+                cmd["parameters"] = selector
+            else:
                 log.warning("Dropped unsupported vehicle type")
                 dropped += 1
                 continue
@@ -8840,7 +8867,7 @@ async def game_master(request: Request):
         validated = GameSitrep(**game_state)
         # Authored content (including hidden status) does not enter cached
         # telemetry, replays, prompt data, or the ordinary situation feed.
-        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world", "director_runtime", "native_ai_tracks"})
+        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world", "director_runtime", "native_ai_tracks", "core_map_intel"})
         session_id = validated.mission_id or _active_session
         if not _valid_session_id(session_id):
             raise ValueError("Invalid session identifier")
@@ -8886,8 +8913,10 @@ async def game_master(request: Request):
         report = validated.dynamic_world
         map_scope = {"session_id": report.session_id, "terrain_id": report.terrain_id,
                      "calibrated": report.calibrated} if report else None
+        core_map_intel = validated.core_map_intel if report is None and validated.director_runtime is None else None
+        native_map_scope = core_map_intel.map_scope() if core_map_intel else None
         game_history.append({"timestamp": time.time(), "state": game_state,
-                             "player_names": player_names, "map_scope": map_scope})
+                             "player_names": player_names, "map_scope": map_scope, "native_map_scope": native_map_scope})
         source_time = validated.mission_time_seconds if "mission_time_seconds" in validated.model_fields_set else None
         runtime = validated.director_runtime
         opted_in = _director.can_observe(report, runtime, session_id, source_time)
@@ -8903,7 +8932,7 @@ async def game_master(request: Request):
         try:
             current = not (write_mode and stale_director) and _dynamic_world.observe(report, director_confirmed=opted_in)
             if current or report is None:
-                _intel_orders.observe(report, game_state, validated.native_ai_tracks)
+                _intel_orders.observe(report, game_state, validated.native_ai_tracks, core_map_intel=core_map_intel)
                 if not stale_director:
                     opted_in = _director.observe(report, runtime, game_state, source_time)
             if current:
@@ -9239,7 +9268,7 @@ async def get_game_state():
     ]}
     return {"timestamp": latest["timestamp"],
             "age_seconds": round(time.time() - latest["timestamp"], 1),
-            "state": state, **({"map_scope": latest["map_scope"]} if latest.get("map_scope") else {})}
+            "state": state, **{name: latest[name] for name in ("map_scope", "native_map_scope") if latest.get(name)}}
 
 
 def _take_manual_command_slot():
@@ -9277,7 +9306,7 @@ async def manual_command(request: Request):
     time_override = body.get("time_override", -1)
     if type(time_override) not in (int, float) or not -1 <= time_override <= 24:
         raise HTTPException(status_code=400, detail="Expected time_override between -1 and 24")
-    commands = _validate_command_batch(body)
+    commands = _validate_command_batch(body, allow_operator_vehicle_selectors=True)
     cmd_count = len(commands.get("commands", []))
     async with _state_lock:
         if _resetting or epoch != _session_epoch:

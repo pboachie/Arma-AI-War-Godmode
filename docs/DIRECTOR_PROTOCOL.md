@@ -117,6 +117,19 @@ are excluded from ordinary state, prompts, and Director replays. There is no
 complete-world census. The addon caps each report to eight nearby samples and
 64 tracks, and rotates through separated player locations over successive reports.
 
+Core 1.0.12 adds the same read-only contacts to the custom AI War Everon and
+Relay Rush scenarios. It sends a `core_map_intel` envelope on their existing
+authenticated SITREPs. The envelope contains `version`, `session_id`,
+`terrain_id`, `scenario_id`, the calibrated Everon `bounds`, and `tracks`.
+Each track uses the stock format above. An empty array means the scope is
+verified but there are no nearby qualifying contacts.
+
+For these custom games, the admin snapshot exposes `native_map_scope`, and
+Field Intel exposes a matching `native_live` plus `native_ai_tracks`. Neither
+opens the map-order, authoring, or Director control scope. The game must be
+current and calibrated before markers render. Stock Conflict continues to
+use its Dynamic World report and never advertises both native feeds.
+
 The existing admin key protects these routes. The game key cannot author
 settings or see the dashboard. Use `GET /api/dashboard/director` for the view:
 

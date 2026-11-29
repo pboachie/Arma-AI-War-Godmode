@@ -229,3 +229,16 @@ test("tracks can be current, stale, absent or unavailable", () => {
   assert.equal(formatTime(24), "00:00");
   assert.equal(formatTime(-1), "");
 });
+
+test("custom Core read-only intel uses its own selected game, live session and terrain", () => {
+  const {scopedNativeAI, buildTracks} = require("../middleware/dashboard.js");
+  const scope = {session_id: "core-match", terrain_id: "everon", calibrated: true};
+  const tracks = [{track_id: "native_ai_7", faction: "FIA", side: "enemy", position: [4505, 62, 4658]}];
+  const intel = {live: null, native_live: scope, native_ai_tracks: tracks};
+  assert.deepEqual(scopedNativeAI(intel, scope, "everon", 1), tracks);
+  assert.deepEqual(scopedNativeAI(intel, {...scope, session_id: "prior"}, "everon", 1), []);
+  assert.deepEqual(scopedNativeAI(intel, scope, "arland", 1), []);
+  assert.deepEqual(scopedNativeAI(intel, scope, "everon", 1000), []);
+  assert.deepEqual(scopedNativeAI(intel, scope, "everon", 1, true), []);
+  assert.equal(buildTracks({}, 12800, tracks)[0].group, "");
+});

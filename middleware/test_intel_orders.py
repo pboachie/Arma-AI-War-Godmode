@@ -75,6 +75,70 @@ def test_native_ai_is_scoped_map_intelligence_not_a_game_command_or_model_input(
         assert "native_ai_tracks" not in state(client)
 
 
+def core_intel(scenario="ai_war_everon", nonce=1, tracks=None):
+    return {"version": 1, "terrain_id": "everon", "scenario_id": scenario,
+            "bounds": [0, 0, 12800, 12800], "session_id": f"core_00000000-0000-4000-8000-{nonce:012x}",
+            "tracks": [] if tracks is None else tracks}
+
+
+STOCK_CONTACT = {"track_id": "native_ai_17", "side": "enemy", "faction": "FIA", "position": [4510, 60, 4650]}
+
+
+@pytest.mark.parametrize("scenario", ["ai_war_everon", "relay_rush"])
+def test_core_telemetry_is_scoped_and_cannot_open_author_or_director_controls(dynamic_app, scenario):
+    module = dynamic_app()
+    intel = core_intel(scenario, tracks=[STOCK_CONTACT, STOCK_CONTACT, {**STOCK_CONTACT,
+                      "track_id": "native_ai_19", "position": [50000, 65, 1690]}])
+    with TestClient(module.app) as client:
+        reply = game(client, None, [unit()], core_map_intel=intel)
+        assert reply == EMPTY_BATCH
+        assert client.get(INTEL, headers=GAME_HEADER).status_code == 401
+        scope = {"session_id": intel["session_id"], "terrain_id": "everon", "calibrated": True}
+        assert state(client) == {"live": None, "orders": [], "native_live": scope,
+                                 "native_ai_tracks": [STOCK_CONTACT]}
+        latest = client.get("/api/game-state", headers=ADMIN_HEADER).json()
+        assert latest["native_map_scope"] == scope and "map_scope" not in latest
+        assert "core_map_intel" not in latest["state"] and "native_ai_tracks" not in latest["state"]
+        assert STOCK_CONTACT["track_id"] not in str(module.game_history)
+        assert STOCK_CONTACT["track_id"] not in module._build_compact_sitrep(latest["state"])
+        assert order(client, session_id=intel["session_id"], terrain_id="everon").status_code == 409
+        assert order(client, session_id=intel["session_id"], terrain_id="everon",
+                     group_id=STOCK_CONTACT["track_id"]).status_code == 409
+        assert client.get("/api/dashboard/director", headers=ADMIN_HEADER).json()["live"] is None
+
+
+def test_core_telemetry_retires_old_scopes_and_does_not_override_stock(dynamic_app):
+    with TestClient(dynamic_app().app) as client:
+        first = core_intel(tracks=[STOCK_CONTACT])
+        second = core_intel(nonce=2)
+        game(client, None, core_map_intel=first)
+        assert state(client)["native_ai_tracks"] == [STOCK_CONTACT]
+        game(client, None, core_map_intel=second)
+        assert state(client)["native_live"]["session_id"] == second["session_id"]
+        assert state(client)["native_ai_tracks"] == []
+        game(client, None, core_map_intel=first)
+        assert "native_ai_tracks" not in state(client)
+        game(client, None, core_map_intel={**second, "bounds": [0, 0, 4096, 4096]})
+        assert "native_live" not in state(client)
+        world = report("arland", "stock-scope")
+        arland_track = {**STOCK_CONTACT, "position": [2800, 27, 1800]}
+        game(client, world, [unit()], core_map_intel=second, native_ai_tracks=[arland_track])
+        assert state(client)["live"]["session_id"] == "stock-scope"
+        assert state(client)["native_ai_tracks"] == [arland_track]
+        assert "native_live" not in state(client)
+
+
+def test_core_observations_expire_without_renewed_feed():
+    from intel_orders import CoreMapIntel, IntelOrders
+
+    now = [100.0]
+    orders = IntelOrders(clock=lambda: now[0])
+    orders.observe(None, {}, core_map_intel=CoreMapIntel.model_validate(core_intel(tracks=[STOCK_CONTACT])))
+    assert orders.view()["native_ai_tracks"] == [STOCK_CONTACT]
+    now[0] += LIVE_SECONDS
+    assert orders.view() == {"live": None, "orders": []}
+
+
 def test_scoped_order_dispatches_once_with_model_off_and_does_not_claim_arrival(dynamic_app):
     with TestClient(dynamic_app().app) as client:
         world = report("arland")

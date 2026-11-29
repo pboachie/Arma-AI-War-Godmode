@@ -20,6 +20,16 @@ For same-host native services, your private middleware endpoints can be loopback
 
 On a phone, choose a server from the compact selector and use the bottom navigation to switch between **Map**, **Fleet**, **Sitrep**, **AI Ops**, **Author**, **Director**, and **Controls**. Controls also contains chat. Author keeps the map visible for placement. Old Field Intelligence links open the same dashboard on the bookmarked game.
 
+## Place an asset from the running game
+
+Open **Assets** for the selected server. Core reads the live scenario and faction catalogs plus the mounted Game Master prefab registries. Search by asset name, faction, or prefab, or filter to vehicles, units, squads, and objects and compositions. You do not need to open the addon's source or copy a GUID for a registered asset.
+
+Drag a result onto the matching tactical map, or select it and tap a point. Review the east and north coordinates and heading, then choose **Place in game**. An uncalibrated terrain can still accept its own in-game coordinates. Dropping or choosing a point only previews the placement. **Placed** in Recent placements means the dedicated server confirmed the spawn. If confirmation is lost, check the server log before retrying.
+
+The admin placement channel also works on Relay Rush. Relay Rush also accepts the existing spawn_vehicle command from an authenticated listener. It places the vehicle uncrewed using Core's existing vehicle resolver and limit. The **GameMode components** filter shows the scenario's attached scripted components. They are not world entities and cannot be dropped on a map. Enable or configure components through the scenario in Workbench. Prefabs a loaded addon does not register in a scenario catalog or Game Master registry cannot be listed automatically.
+
+Asset requests require the dashboard key. Core negotiates the library with compatible middleware through the optional placeables_v1 query capability and uses a separate, game-authenticated channel for indexing and placement receipts. Older middleware and listeners that do not return the capability continue using the original command flow.
+
 ## Run an action from chat
 
 In **Chat**, check the selected game. **Ask** explains the match without changing it. **Run in game** queues a supported action for the current match.

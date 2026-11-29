@@ -1,0 +1,25 @@
+    .asset-library { display: grid; gap: 12px; }
+    .asset-library h3 { font-size: .9rem; margin: 0 0 4px; }
+    .asset-library .meta { margin: 0; line-height: 1.4; }
+    .asset-library-filter, .asset-placement-coords { display: grid; gap: 8px; }
+    .asset-library-filter { grid-template-columns: minmax(0, 4fr) minmax(0, 3fr); }
+    .asset-library-filter label, .asset-placement-coords label { display: grid; gap: 4px; font-size: .78rem; min-width: 0; }
+    .asset-library input, .asset-library select { width: 100%; min-width: 0; }
+    .asset-results, .asset-receipts ul { margin: 0; list-style: none; padding: 0; display: grid; gap: 5px; }
+    .asset-results { max-height: 255px; min-height: 50px; align-content: start; overflow: auto; padding: 2px; }
+    .asset-row { text-align: left; width: 100%; display: grid; gap: 2px; min-height: 40px; padding: 6px 9px; }
+    .asset-row strong, .asset-row span { overflow-wrap: anywhere; }
+    .asset-row[draggable="true"] { cursor: grab; }
+    .asset-row[aria-pressed="true"] { border-color: var(--green); background: var(--green-bg); }
+    .asset-pagination { display: flex; gap: 8px; justify-content: space-between; align-items: center; }
+    .asset-placement-form { display: grid; gap: 10px; border: 1px solid var(--green-border); padding: 10px; border-radius: var(--radius); background: var(--green-bg); }
+    .asset-placement-coords { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .asset-receipts { padding-top: 8px; border-top: 1px solid var(--border); }
+    .asset-receipts li { font-size: .78rem; overflow-wrap: anywhere; }
+    #asset-placement-marker { fill: #091a13; stroke: #a7ffc7; stroke-width: 2.5; vector-effect: non-scaling-stroke; pointer-events: none; }
+    #battle-map.asset-drop-target { outline: 2px dashed var(--green); outline-offset: -3px; }
+    #battle-map.asset-armed { cursor: crosshair; }
+    @media (max-width: 860px) {
+      .workspace[data-mobile-view="assets"] .map-window { min-height: 215px; height: clamp(215px, 36dvh, 380px); }
+      .asset-library-filter { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    }

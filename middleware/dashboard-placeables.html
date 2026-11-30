@@ -1,0 +1,51 @@
+          <div id="view-assets" class="side-pane" hidden>
+            <section class="panel asset-library" aria-labelledby="asset-library-heading">
+              <div class="bar">
+                <div>
+                  <h2 id="asset-library-heading">Placeable assets</h2>
+                  <p id="asset-library-summary" class="meta">Waiting for the selected game.</p>
+                </div>
+                <button type="button" id="asset-library-refresh" class="compact">Refresh</button>
+              </div>
+              <div class="asset-library-filter">
+                <label>Find an asset <input type="search" id="asset-search" maxlength="120" placeholder="Name, faction or prefab"></label>
+                <label>Category
+                  <select id="asset-kind">
+                    <option value="">All categories</option>
+                    <option value="vehicle">Vehicles</option>
+                    <option value="unit">Units</option>
+                    <option value="squad">Squads</option>
+                    <option value="prop">Objects &amp; compositions</option>
+                    <option value="component">GameMode components</option>
+                  </select>
+                </label>
+              </div>
+              <p id="asset-library-guidance" class="meta">Drag an asset onto the map, or select it and tap a position. Review before placing.</p>
+              <ul id="asset-results" class="asset-results" aria-label="Loaded assets"></ul>
+              <div class="asset-pagination">
+                <button type="button" class="compact" id="asset-prev" aria-label="Previous asset page">Previous</button>
+                <span class="meta" id="asset-page"></span>
+                <button type="button" class="compact" id="asset-next" aria-label="Next asset page">Next</button>
+              </div>
+              <form class="asset-placement-form" id="asset-placement" hidden>
+                <div>
+                  <h3 id="asset-selected">Placement preview</h3>
+                  <p id="asset-placement-map-help" class="meta"></p>
+                </div>
+                <div class="asset-placement-coords">
+                  <label>East (m) <input id="asset-east" type="number" step="0.1" required></label>
+                  <label>North (m) <input id="asset-north" type="number" step="0.1" required></label>
+                  <label>Heading (°) <input id="asset-yaw" type="number" step="1" min="0" max="359" value="0" required></label>
+                </div>
+                <div class="actions">
+                  <button type="submit" id="asset-submit">Place in game</button>
+                  <button type="button" id="asset-cancel">Cancel</button>
+                </div>
+              </form>
+              <p id="asset-status" class="status" role="status" aria-live="polite"></p>
+              <section class="asset-receipts" aria-labelledby="asset-history-heading">
+                <h3 id="asset-history-heading">Recent placements</h3>
+                <ul id="asset-history" aria-label="Placement receipts"></ul>
+              </section>
+            </section>
+          </div>

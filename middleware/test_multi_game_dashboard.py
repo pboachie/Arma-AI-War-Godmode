@@ -198,13 +198,14 @@ def test_one_private_dashboard_shell_and_a_narrow_legacy_redirect(monkeypatch, t
         assets = {name: (source / name).read_text(encoding="utf-8") for name in (
             "tactical-map.html", "tactical-map.css", "tactical-map.js",
             "dashboard-author.html", "dashboard-author.css", "dashboard-author.js",
-            "dashboard-director.html", "dashboard-director.js", "dashboard.js")}
+            "dashboard-director.html", "dashboard-director.js", "dashboard-placeables.html",
+            "dashboard-placeables.css", "dashboard-placeables.js", "dashboard.js")}
         for name, text in assets.items():
             assert html.count(text) == 1, name
         style = html[html.index("<style"):html.index("</style>")]
         assert assets["tactical-map.css"] in style and assets["dashboard-author.css"] in style
         script = "\n".join(assets[name] for name in (
-            "tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard.js"))
+            "tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard-placeables.js", "dashboard.js"))
         assert script in html[html.index("<script"):]
         for marker in ("GODMODE_CSP_NONCE", "GODMODE_DASHBOARD_SCRIPT", "GODMODE_TACTICAL_MAP_",
                        "GODMODE_DASHBOARD_AUTHOR_", "GODMODE_DASHBOARD_DIRECTOR_"):

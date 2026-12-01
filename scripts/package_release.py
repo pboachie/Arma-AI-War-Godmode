@@ -22,6 +22,15 @@ INSTALLER_TEMPLATE = "scripts/bootstrap-release.sh"
 VPS_FILES = (
     "LICENSE",
     "compose.yml",
+    "docs/media/ATTRIBUTION.md",
+    "docs/media/author-arland.gif",
+    "docs/media/field-intelligence-everon.jpg",
+    "docs/media/fleet-mobile.jpg",
+    "docs/media/ready-arland.png",
+    "docs/media/ready-detail.png",
+    "docs/media/ready-everon.png",
+    "docs/media/ready-mobile.png",
+    "docs/media/ready-relay.png",
     "middleware/.dockerignore",
     "middleware/.env.example",
     "middleware/Dockerfile",
@@ -127,6 +136,14 @@ bash scripts/install-vps.sh
 The installer builds the middleware image, creates two private keys, and publishes only to VPS loopback.
 See the [dashboard instructions]({base}/README.md#open-the-dashboard) and [operator runbook]({base}/docs/OPERATIONS.md).
 Get the addon from [Bohemia's Workshop](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9).
+
+## Dashboard screenshots
+
+![Everon Readiness preview](docs/media/ready-everon.png)
+
+[Everon post detail](docs/media/ready-detail.png) · [Relay Rush standby](docs/media/ready-relay.png) · [Arland opening](docs/media/ready-arland.png) · [Mobile Readiness](docs/media/ready-mobile.png)
+
+[Field intelligence](docs/media/field-intelligence-everon.jpg) · [Fleet on mobile](docs/media/fleet-mobile.jpg) · [Dynamic World authoring](docs/media/author-arland.gif) · [Media credits](docs/media/ATTRIBUTION.md)
 """
     manifest = {"commit": commit, "package": "linux-vps", "tag": tag}
     return {"README.md": (header + instructions).encode(),

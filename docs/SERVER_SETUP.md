@@ -61,11 +61,11 @@ Using the same paths and game account:
 
 Check the dedicated-server startup log for the loaded scenario and for config errors. The loopback-only default is for a local/private baseline. A client on another machine cannot join through the default loopback bind. Stop the game process gracefully before changing its config or profile. Next, [connect the Workshop addon](ADDON_SETUP.md) and test privately before allowing players in.
 
-### Test the readiness candidate privately
+### Verify opening readiness
 
-For an isolated test, pair Core 1.0.15 with the unreleased middleware v3.1.0 candidate. Keep the scenario dependencies pinned to Everon 1.2.0, Relay Rush 1.0.0, or Dynamic World 1.1.1 as applicable. Use the last qualified published pins for hosting until the candidate has been qualified and released. A game bridge alone can run without readiness.
+Pair Core 1.0.15 with the middleware release that adds the Readiness dashboard. Keep the scenario dependencies pinned to Everon 1.2.0, Relay Rush 1.0.0, or Dynamic World 1.1.1 as applicable. A game bridge alone can run without readiness.
 
-Give the candidate a separate profile. Install the game key and optional middleware URL there, not in the game config. The game keeps its marker, plan slots and outcome snapshots in that profile. Outcome snapshots are not replayed in a new world by this candidate. Leave `godmode_keeper_off.txt` absent to negotiate. To disable keeper work independently of middleware, create that empty file in the specific server's profile. Verify the game log after its next check. [Profile file reference](ADDON_SETUP.md#keep-the-readiness-profile-private)
+Give each server a separate profile. Install the game key and optional middleware URL there, not in the game config. The game keeps its marker, plan slots and outcome snapshots in that profile. Core does not replay outcome snapshots in a new world. Leave `godmode_keeper_off.txt` absent to negotiate. To disable keeper work independently of middleware, create that empty file in the specific server's profile. Verify the game log after its next check. [Profile file reference](ADDON_SETUP.md#keep-the-readiness-profile-private)
 
 Keep the model disabled and check the intended scenario, report and policy echo before adopting Maintain. Mode S dedicated-server qualification and a real-client join test are separate. Do not infer a ready world or a client result from a boot log. [Readiness settings](OPERATIONS.md#configure-opening-readiness) · [Local qualification](DEVELOPMENT.md#qualify-opening-readiness-locally)
 

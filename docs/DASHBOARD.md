@@ -50,7 +50,7 @@ Watch **Author** for an objective acknowledgement and the map for waypoint recei
 
 ## Author a Dynamic World objective
 
-For the readiness candidate, use **AI War – Core 1.0.15** with **AI War – Dynamic World 1.1.1** and the paired middleware. Use the last qualified published pins until the candidate is released. Dynamic World extends supported **stock Conflict** matches. It does not convert the separate AI War Everon Conflict or Relay Rush scenarios. On a new Arland server use the stock mission ID <code>{C41618FD18E9D714}Missions/23_Campaign_Arland.conf</code>. For stock Everon use <code>{ECC61978EDCC2B5A}Missions/23_Campaign.conf</code>. [Dynamic World on Workshop](https://reforger.armaplatform.com/workshop/144133450A9678A7)
+For opening readiness, use **AI War – Core 1.0.15** with **AI War – Dynamic World 1.1.1** and the paired middleware. Dynamic World extends supported **stock Conflict** matches. It does not convert the separate AI War Everon Conflict or Relay Rush scenarios. On a new Arland server use the stock mission ID <code>{C41618FD18E9D714}Missions/23_Campaign_Arland.conf</code>. For stock Everon use <code>{ECC61978EDCC2B5A}Missions/23_Campaign.conf</code>. [Dynamic World on Workshop](https://reforger.armaplatform.com/workshop/144133450A9678A7)
 
 Pin both mods in your private Workshop mods file.
 

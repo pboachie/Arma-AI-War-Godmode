@@ -1,7 +1,7 @@
 # AI War opening readiness
 
-Opening readiness is an additive protocol for Core 1.0.15 and the planned
-middleware v3.1.0. It prepares the opening of a fictional Arma Reforger match
+Opening readiness is an additive protocol for Core 1.0.15 and the paired
+middleware release. It prepares the opening of a fictional Arma Reforger match
 without an LLM. It does not change the wire formats for Dynamic World, the
 Match Director, native map intel, side operations, or Assets.
 

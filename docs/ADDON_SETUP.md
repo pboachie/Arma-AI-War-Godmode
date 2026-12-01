@@ -1,12 +1,10 @@
 # Connect AI War to middleware
 
-The local examples below identify the Core 1.0.15 readiness candidate and pair it with the planned middleware v3.1.0. Both versions are unreleased. Use exact candidate packs for local qualification and the last qualified published pins for hosting. Core 1.0.6 predates game-key authentication and the server-profile URL override. Do not disable middleware authentication to use the older build. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9) · [Release status](RELEASES.md#unreleased-middleware-v310-and-core-1015)
+The examples below pair Core 1.0.15 with the middleware release that adds the Readiness dashboard. Core 1.0.6 predates game-key authentication and the server-profile URL override. Do not disable middleware authentication to use the older build. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9) · [Release status](RELEASES.md#opening-readiness-and-core-1015)
 
 ## Pin the Workshop build
 
-The version entries identify the intended builds. Core 1.0.15 is not
-available from Workshop yet. Mount the exact local Core pack for candidate
-qualification.
+Pin the exact Workshop versions below. Check the dedicated-server startup log and the Readiness game echo before enabling keeper actions.
 
 For stock Conflict, leave the default `ARMA_SCENARIO_ID` unchanged and save this as `"$arma_private/workshop-mods.json"` using the paths from the dedicated-server setup guide.
 

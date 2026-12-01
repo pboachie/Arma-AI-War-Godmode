@@ -105,7 +105,7 @@ For an install from a release archive, read the source SHA and tag from `RELEASE
 
 ## Configure opening readiness
 
-Use the paired Core 1.0.15 and middleware v3.1.0 candidate for a private qualification run. These are the startup settings for each game's own middleware. Change them in that instance's `middleware/.env` and recreate it. Keep `LLM_PROVIDER=disabled` for a rules-only check.
+Pair Core 1.0.15 with the middleware release that adds the Readiness dashboard. These are the startup settings for each game's own middleware. Change them in that instance's `middleware/.env` and recreate it. Keep `LLM_PROVIDER=disabled` for a rules-only check.
 
 | Setting | Default | What it controls |
 | --- | --- | --- |

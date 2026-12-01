@@ -21,7 +21,7 @@ The relay layout is set at the start of each run. Crew requirements and wave lim
 
 ## Host it
 
-Set `ARMA_SCENARIO_ID='{ECBA418FD712C053}Missions/AI_War_Relay_Rush.conf'` in your private server environment and set `ARMA_MAX_PLAYERS` to the desired slot count, up to 128. The local readiness candidate uses the pins below. Use the last qualified published Core until 1.0.15 is released.
+Set `ARMA_SCENARIO_ID='{ECBA418FD712C053}Missions/AI_War_Relay_Rush.conf'` in your private server environment and set `ARMA_MAX_PLAYERS` to the desired slot count, up to 128. Use the pins below for opening readiness.
 
 ```json
 [
@@ -42,6 +42,6 @@ Without a game key, or if middleware is unreachable, local rounds and counterwav
 
 ## Check pre-round readiness
 
-With Core 1.0.15 and the paired middleware candidate, the keeper can add a small ambient standby set before a round, only while nobody is connected. Install the approved private keep-clear file on the Relay Rush middleware first. Without it, expect no keeper pickets. Check **Readiness** for the actual game echo. Pickets are not relay defenders, objectives, or wave receipts.
+With Core 1.0.15 and the paired middleware release, the keeper can add a small ambient standby set before a round, only while nobody is connected. Install the approved private keep-clear file on the Relay Rush middleware first. Without it, expect no keeper pickets. Check **Readiness** for the actual game echo. Pickets are not relay defenders, objectives, or wave receipts.
 
 The keeper never seeds, restores, treats, tops up or late-scales Relay Rush while anyone is connected, including players still in the deploy menu. The ledger counts scenario forces but never refuses a wave or removes a picket to make room for one. Relay Rush 1.0.0 still owns its placement, hold and wave cadence, timers, victory and teardown. Its addon is unchanged. Qualify the unchanged round and wave sequence separately from standby placement. [Readiness settings and private files](OPERATIONS.md#configure-opening-readiness)

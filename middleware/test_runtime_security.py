@@ -70,6 +70,8 @@ def test_public_surface_and_missing_configuration(runtime):
             ("GET", "/api/server/log/stream"), ("GET", "/api/game-state"),
             ("GET", "/docs"), ("GET", "/redoc"), ("GET", "/openapi.json"),
             ("POST", "/api/game-master"), ("GET", "/api/pending-commands"),
+            ("POST", "/api/game-master/sites"), ("GET", "/api/dashboard/opening"),
+            ("POST", "/api/dashboard/opening/action"),
             ("POST", "/api/server/rcon"), ("POST", "/api/rcon"), ("POST", "/api/server/start"),
         ):
             result = client.request(method, path, headers=ADMIN_HEADER, follow_redirects=False)
@@ -98,6 +100,26 @@ def test_keys_are_scoped_and_only_a_single_header_counts(runtime):
     assert client.post("/api/game-master", headers=ADMIN_HEADER, json={}).status_code == 401
     assert client.get("/api/pending-commands", headers=ADMIN_HEADER).status_code == 401
     assert client.get("/api/pending-commands", headers=GAME_HEADER).json() == EMPTY_BATCH
+
+
+def test_opening_routes_are_scoped_by_exact_method_and_key(runtime):
+    client = TestClient(runtime().app)
+    scopes = [("GET", "/api/dashboard/opening"), ("POST", "/api/dashboard/opening/action"),
+              ("GET", "/api/dashboard/games/primary/field/opening"),
+              ("POST", "/api/dashboard/games/primary/field/opening_action")]
+    for method, path in scopes:
+        assert client.request(method, path, headers=GAME_HEADER).status_code == 401
+        assert client.request(method, path).status_code == 401
+    sites = "/api/game-master/sites"
+    assert client.post(sites, headers=ADMIN_HEADER, json={}).status_code == 401
+    assert client.post(sites, headers=[("X-API-Key", GAME)] * 2, json={}).status_code == 401
+    assert client.get(sites, headers=GAME_HEADER, follow_redirects=False).status_code == 401
+    assert client.post(sites + "/", headers=GAME_HEADER, follow_redirects=False, json={}).status_code == 401
+    assert client.post(sites, headers=GAME_HEADER, json={}).status_code == 422
+    assert client.get(scopes[0][1], headers=ADMIN_HEADER).status_code == 200
+    assert client.get(scopes[2][1], headers=ADMIN_HEADER).status_code == 200
+    assert client.post(scopes[1][1], headers=ADMIN_HEADER, json={}).status_code == 422
+    assert client.post(scopes[3][1], headers=ADMIN_HEADER, json={}).status_code == 422
 
 
 def test_bad_key_config_fails_closed(runtime):
@@ -455,10 +477,20 @@ def test_authenticated_game_rate_buckets_do_not_interfere(runtime, monkeypatch):
         for _ in range(10):
             assert client.get("/api/pending-commands", headers=GAME_HEADER).json() == EMPTY_BATCH
         assert client.get("/api/pending-commands", headers=GAME_HEADER).status_code == 429
+        for _ in range(10):
+            assert client.post("/api/game-master/sites", headers=ADMIN_HEADER, json={}).status_code == 401
+        for _ in range(8):
+            assert client.post("/api/game-master/sites", headers=GAME_HEADER, json={}).status_code == 422
+        sites_limited = client.post("/api/game-master/sites", headers=GAME_HEADER, json={})
+        assert sites_limited.status_code == 429 and sites_limited.headers["retry-after"] == "1"
+        for _ in range(8):
+            assert client.post("/api/game-master/placeables", headers=GAME_HEADER, json={}).status_code == 422
+        assert client.post("/api/game-master/placeables", headers=GAME_HEADER, json={}).status_code == 429
         assert client.get("/api/health", headers=ADMIN_HEADER).status_code == 200
         clock.return_value += 10
         assert client.post("/api/game-master", headers=GAME_HEADER, json={}).status_code == 200
         assert client.get("/api/pending-commands", headers=GAME_HEADER).status_code == 200
+        assert client.post("/api/game-master/sites", headers=GAME_HEADER, json={}).status_code == 422
 
 
 def test_lifecycle_config_returns_only_operational_fields(runtime, monkeypatch, caplog):
@@ -713,6 +745,9 @@ def test_dashboard_is_a_nonced_shell_without_external_code(runtime):
     assert "img-src blob:" in policy
     assert ADMIN not in first.text and GAME not in first.text
     assert '<div id="console" hidden>' in first.text
+    assert 'id="opening-layer"' in first.text and 'id="opening-heading"' in first.text
+    assert "GODMODE_DASHBOARD_OPENING" not in first.text
+    assert first.text.index("globalThis.AIWarDashboardOpening =") < first.text.index("AIWarDashboardOpening?.mount")
     for missing in ("<script src=", "<link", "innerHTML", "EventSource", "localStorage", "sessionStorage"):
         assert missing not in first.text
     assert 'mode: "same-origin", redirect: "error"' in first.text

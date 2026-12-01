@@ -6,8 +6,11 @@
   const VALID_GAME_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
   const VALID_GROUP_ID = /^[a-zA-Z0-9_.:-]{1,64}$/;
   const MAP_PROFILES_PATH = "/api/dashboard/maps";
-  const FIELD_READS = new Set(["content", "secrets", "intel", "director"]);
-  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders", "director-action", "placeables-search", "placeables-place"]);
+  const FIELD_READS = new Set(["content", "secrets", "intel", "director", "opening"]);
+  const FIELD_WRITES = new Set(["drafts", "action", "suggest", "orders", "director-action", "placeables-search",
+    "placeables-place", "opening_action"]);
+  // Field aliases are lower-case letters, hyphens and underscores ("opening_action"); the sets above are the allowlist.
+  const FIELD_PATH = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z][a-z_-]{0,39})$/;
   const DIAGNOSTIC_VIEWS = new Set([
     "game", "commands", "tactical", "plan", "campaign", "health", "stats", "metrics",
     "server", "serverMetrics", "rcon", "behavior", "logs", "agents", "replays", "reports",
@@ -173,6 +176,108 @@
       .filter(item => item && item.toLowerCase() !== "none").slice(0, 12);
   }
 
+  // Middleware /api/health side_operations.state values that explain an idle Core side operation.
+  const SIDE_OPERATION_IDLE = Object.freeze({
+    awaiting_core: "start sent, waiting for the game",
+    start_queued: "start queued for the next report",
+    deciding: "choosing the next operation",
+    not_permitted: "not permitted: no connected player, Director in control, or no decision source",
+    waiting_for_players: "waiting for a deployed player on a route faction",
+    routes_not_allowed: "no eligible route is in GODMODE_SIDE_OPERATION_ROUTES",
+    cooling_down: "routes cooling down after a failed or unanswered start",
+    resting: "resting before the next run",
+    ready: "ready",
+  });
+
+  function sideOperationText(state, health) {
+    const active = state?.side_operations?.active;
+    if (active && typeof active === "object") {
+      const route = array(state.side_operations.routes).find(r => r?.route_id === active.route_id);
+      const journey = active.kind === "defense"
+        ? clean(route?.delivery_name)
+        : [clean(route?.pickup_name), clean(route?.delivery_name)].filter(Boolean).join(" → ");
+      return [label(active.kind), label(active.status), journey].filter(Boolean).join(" · ");
+    }
+    const status = health?.side_operations;
+    const key = clean(status?.state, 32);
+    // Absent for older middleware; "unavailable" for scenarios without authored routes.
+    if (!Object.hasOwn(SIDE_OPERATION_IDLE, key)) return "";
+    const wait = status.next_decision_in_s;
+    const reason = key === "resting" && Number.isInteger(wait) && wait > 0
+      ? "next decision in " + formatDuration(wait) : SIDE_OPERATION_IDLE[key];
+    const decider = status.rules === true
+      ? (status.model === "available" ? "model decides, rules fall back" : "rules decide")
+      : (status.model === "available" ? "model only" : "no decision source");
+    return ["Side operations idle", reason, decider].join(" · ");
+  }
+
+  // Fleet card lines from a peer's /api/health status objects (director, opening, starter), as the hub's
+  // probe_game_summary sanitized them. A missing object means an older peer and gives no line. The Director
+  // line says what is set and whether a Director runtime is live; the Readiness line leads with the game's echo.
+  const FLEET_DIRECTOR_MODES = Object.freeze({off: "Off", observe: "Observe", assist: "Assist", auto: "Auto"});
+  const FLEET_OPENING_MODES = Object.freeze({off: "Off", observe: "Observe", maintain: "Maintain", full: "Full"});
+  const FLEET_KEEPERS = Object.freeze({observe: "Observe", maintain: "Maintain", full: "Full", halt: "Halted"});
+  const FLEET_OPENING_STATES = Object.freeze({
+    ready: ["Ready", "live"], preparing: ["Preparing", "stale"], degraded: ["Degraded", "offline"],
+    unsupported: ["Not supported by this Core", "waiting"], stale: ["Stale", "stale"], off: ["Off", "off"],
+  });
+  const FLEET_STARTER_STATES = Object.freeze({
+    off: ["Off", "off"], unsupported: ["Needs Core 1.0.15", "waiting"], issued: ["Issued, not active yet", "stale"],
+    active: ["Active", "live"], refreshing: ["Refreshing", "live"], done: ["Done", "waiting"],
+    exhausted: ["Attempts used up", "offline"],
+  });
+  const fleetCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const fleetObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const fleetCode = value => typeof value === "string" && /^[a-z0-9_]{1,40}$/.test(value) ? value : "";
+
+  function fleetStatusLines(summary) {
+    const lines = [];
+    const director = summary?.director_status;
+    if (fleetObject(director)) {
+      const name = Object.hasOwn(FLEET_DIRECTOR_MODES, director.mode) ? FLEET_DIRECTOR_MODES[director.mode] : "";
+      lines.push({key: "director", ...(!name ? {text: "Director: Mode unavailable", state: "waiting"}
+        : director.mode === "off" ? {text: "Director: Off", state: "off"}
+        : director.live === true ? {text: "Director: " + name + ", live", state: "live"}
+        : {text: "Director: Set to " + name + ", not live", state: "stale"})});
+    }
+    const opening = summary?.opening_status;
+    if (fleetObject(opening)) {
+      const known = Object.hasOwn(FLEET_OPENING_STATES, opening.state) ? FLEET_OPENING_STATES[opening.state] : null;
+      const [stateText, state] = known || [opening.state === "unknown" ? "Unknown state" : "State not reported", "waiting"];
+      const keeper = Object.hasOwn(FLEET_KEEPERS, opening.keeper) ? FLEET_KEEPERS[opening.keeper] : "";
+      const mode = Object.hasOwn(FLEET_OPENING_MODES, opening.mode) ? FLEET_OPENING_MODES[opening.mode] : "";
+      const ready = fleetCount(opening.posts_ready), planned = fleetCount(opening.posts_planned);
+      const bleeding = fleetCount(opening.posts_bleeding);
+      const total = fleetCount(opening.ledger_total), limit = fleetCount(opening.ledger_limit);
+      const build = typeof opening.core_build === "string" && /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(opening.core_build)
+        ? opening.core_build : "";
+      // The profile can be stale or off while /health still carries the last game echo.
+      const currentEcho = ["ready", "preparing", "degraded"].includes(opening.state);
+      const parts = [
+        "Readiness: " + stateText,
+        keeper ? (currentEcho ? keeper + " in force" : "Last echo: " + keeper)
+          : mode && opening.mode !== "off" ? "Set to " + mode + ", not echoed" : "",
+        planned !== null && planned > 0 && ready !== null ? ready + "/" + planned + " posts ready" : "",
+        bleeding ? bleeding + " bleeding" : "",
+        total !== null && limit !== null && limit > 0 ? "AI " + total + "/" + limit : "",
+        opening.atlas === "missing" ? "atlas missing" : "",
+        build ? "Core " + build : "",
+      ];
+      lines.push({key: "opening", text: parts.filter(Boolean).join(" · "), state});
+    }
+    const starter = summary?.starter_status;
+    if (fleetObject(starter)) {
+      const known = Object.hasOwn(FLEET_STARTER_STATES, starter.state) ? FLEET_STARTER_STATES[starter.state] : null;
+      const [stateText, state] = known || [starter.state === "unknown" ? "Unknown state" : "State not reported", "waiting"];
+      const age = Number.isSafeInteger(starter.age_s) && starter.age_s >= 0 ? formatDuration(starter.age_s) : "";
+      const ops = fleetCount(starter.ops_used);
+      const parts = ["Starter: " + stateText, fleetCode(starter.site), age ? "age " + age : "",
+        ops ? ops + " operation" + (ops === 1 ? "" : "s") : ""];
+      lines.push({key: "starter", text: parts.filter(Boolean).join(" · "), state});
+    }
+    return lines;
+  }
+
   function activityFrom(result) {
     return array(result?.commands).slice(-12).reverse().flatMap(entry => {
       if (!entry || typeof entry !== "object") return [];
@@ -270,14 +375,15 @@
       if (snap && VALID_GAME_ID.test(snap[1])) return true;
       const diag = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/data\/([A-Za-z]+)$/.exec(path);
       if (diag && VALID_GAME_ID.test(diag[1]) && DIAGNOSTIC_VIEWS.has(diag[2])) return true;
-      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z-]+)$/.exec(path);
-      if (field && FIELD_READS.has(field[2])) return true;
+      const field = FIELD_PATH.exec(path);
+      if (field && VALID_GAME_ID.test(field[1]) && FIELD_READS.has(field[2])) return true;
       return false;
     }
     if (method === "POST") {
       const write = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/(manual-command|chat|reset)$/.exec(path);
-      const field = /^\/api\/dashboard\/games\/([a-z0-9][a-z0-9_-]{0,39})\/field\/([a-z-]+)$/.exec(path);
-      return Boolean((write && VALID_GAME_ID.test(write[1])) || (field && FIELD_WRITES.has(field[2])));
+      const field = FIELD_PATH.exec(path);
+      return Boolean((write && VALID_GAME_ID.test(write[1]))
+        || (field && VALID_GAME_ID.test(field[1]) && FIELD_WRITES.has(field[2])));
     }
     return false;
   }
@@ -291,7 +397,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       WORLD, projectPosition, buildTracks, scopedNativeAI, filterTracks, clusterTracks, objectivesFrom,
-      activityFrom, executionSummaryFrom, terrainConfigFor, isAllowedDashboardPath,
+      sideOperationText, fleetStatusLines, activityFrom, executionSummaryFrom, terrainConfigFor, isAllowedDashboardPath,
       freshness, formatTime, formatDuration, normalizeHeading,
     };
   }
@@ -333,7 +439,7 @@
   let activeTerrain = terrainConfigFor(null, "auto", defaultTerrainHint);
   const mapBlobUrls = new Map();
   const mapProfiles = new Map();
-  let mapReady = false, tactics, author, director, assetLibrary;
+  let mapReady = false, tactics, author, director, assetLibrary, opening;
   let activeSideView = "situation", activeMobileView = "map";
   let transcriptsByGame = new Map();
   let camera = {x: WORLD / 2, y: WORLD / 2, span: WORLD};
@@ -359,7 +465,16 @@
     && a.grid_step_m === b.grid_step_m;
   const authorVisible = () => Boolean(session?.unlocked && !byId("view-author").hidden);
   const directorVisible = () => Boolean(session?.unlocked && !byId("view-director").hidden);
-  const assetsVisible = () => Boolean(session?.unlocked && !byId("view-assets").hidden);
+  const assetsVisible = () => Boolean(session?.unlocked && byId("view-assets")?.hidden === false);
+  const openingVisible = () => Boolean(session?.unlocked && byId("view-opening") && !byId("view-opening").hidden);
+  const gameOffline = () => Boolean(currentSnap && (!currentSnap.sections?.game?.ok || currentSnap.reachability !== "online"));
+  const panelTargetAvailable = () => Boolean(session?.unlocked && currentGame()?.configured
+    && currentSnap?.reachability !== "auth_error");
+
+  function syncOpening() {
+    if (panelTargetAvailable()) opening?.sync();
+    else opening?.reset();
+  }
 
   function mapMismatch() {
     const expected = displayTerrainId() || currentGame()?.terrain?.id;
@@ -434,7 +549,7 @@
 
   function requestField(action, method = "GET", payload) {
     const id = selectedGameId, active = session;
-    if (!active?.unlocked || !VALID_GAME_ID.test(id) || !currentGame()?.configured) {
+    if (!VALID_GAME_ID.test(id) || !panelTargetAvailable()) {
       return Promise.reject(new Error("Select a configured game first."));
     }
     const path = "/api/dashboard/games/" + encodeURIComponent(id) + "/field/" + action;
@@ -482,7 +597,8 @@
   function clearMapLayers() {
     byId("basemap").removeAttribute("href");
     byId("grid-canvas").hidden = true;
-    for (const id of ["grid-layer", "place-layer", "density-layer", "trail-layer", "heading-layer", "author-layer", "director-layer", "tactical-overlay", "marker-layer"]) {
+    for (const id of ["grid-layer", "place-layer", "density-layer", "trail-layer", "heading-layer", "opening-layer",
+      "author-layer", "director-layer", "tactical-overlay", "marker-layer"]) {
       byId(id).replaceChildren();
     }
     byId("map-scale").hidden = true;
@@ -521,9 +637,11 @@
     tactics?.reset();
     author?.reset();
     director?.reset();
+    opening?.reset();
     clearMapLayers();
     revokeMapBlobs();
     mapProfiles.clear();
+    byId("fleet-cards").replaceChildren();
     byId("console").hidden = true;
     byId("mast-controls").hidden = true;
     byId("mobile-nav").hidden = true;
@@ -543,7 +661,9 @@
     mapAppearance.value = "color";
     byId("track-mobility").value = "all";
     for (const input of layerInputs) input.checked = input.defaultChecked;
-    for (const id of ["show-labels", "show-heading", "show-density", "show-director"]) byId(id).checked = byId(id).defaultChecked;
+    for (const id of ["show-labels", "show-heading", "show-density", "show-director", "show-opening"]) {
+      byId(id).checked = byId(id).defaultChecked;
+    }
     activeSideView = "situation";
     activeMobileView = "map";
     applyViewVisibility();
@@ -574,16 +694,19 @@
     const mapCol = byId("map-column");
     const sideCol = byId("side-column");
     const hadDirector = directorVisible();
-    const panes = {
+    const hadOpening = openingVisible();
+    // Every pane is a direct child of the side column; a missing fragment pane is skipped, never nested.
+    const panes = Object.fromEntries(Object.entries({
       situation: byId("view-situation"),
       operations: byId("view-operations"),
       author: byId("view-author"),
       assets: byId("view-assets"),
       director: byId("view-director"),
+      opening: byId("view-opening"),
       controls: byId("view-controls"),
       chat: byId("view-chat"),
       fleet: byId("view-fleet"),
-    };
+    }).filter(([, el]) => el));
     mapCol.parentElement.dataset.mobileView = isNarrow ? activeMobileView : "";
     if (isNarrow) {
       mapCol.classList.toggle("mobile-hidden", !["map", "author", "assets"].includes(activeMobileView));
@@ -610,6 +733,7 @@
     }
     author?.sync();
     if (!hadDirector && directorVisible()) void director?.refresh();
+    if (!hadOpening && openingVisible() && panelTargetAvailable()) void opening?.refresh();
     assetLibrary?.sync();
     tactics?.refresh();
     if (!mapCol.classList.contains("mobile-hidden")) scheduleDraw();
@@ -682,6 +806,8 @@
     if (panels) {
       author?.sync();
       director?.sync();
+      syncOpening();
+      assetLibrary?.sync();
     }
     scheduleDraw();
   }
@@ -956,6 +1082,7 @@
       author?.draw();
       assetLibrary?.draw();
       director?.draw();
+      opening?.draw();
     });
   }
 
@@ -1263,6 +1390,18 @@
       addStat("Reported FPS", state === "live" && Number.isFinite(f?.server_fps) ? String(Math.round(f.server_fps)) : "—");
       card.append(dl);
 
+      const statusLines = fleetStatusLines(f);
+      if (statusLines.length) {
+        const box = node("div", "", "fleet-status");
+        for (const line of statusLines) {
+          const row = node("p", line.text, "meta");
+          row.dataset.state = line.state;
+          row.dataset.fleetStatus = line.key;
+          box.append(row);
+        }
+        card.append(box);
+      }
+
       const foot = document.createElement("div");
       foot.className = "bar";
       foot.append(node("span", "ID: " + g.id, "dim mono"));
@@ -1376,13 +1515,8 @@
     const objectives = objectivesFrom(state);
     byId("objectives").replaceChildren(...objectives.map(item => node("li", item)));
     byId("objective-empty").hidden = Boolean(objectives.length);
-    const activeSide = state?.side_operations?.active;
-    const route = array(state?.side_operations?.routes).find(r => r?.route_id === activeSide?.route_id);
     const opEl = byId("side-operation");
-    const journey = activeSide?.kind === "defense"
-      ? clean(route?.delivery_name)
-      : [clean(route?.pickup_name), clean(route?.delivery_name)].filter(Boolean).join(" → ");
-    opEl.textContent = [label(activeSide?.kind), label(activeSide?.status), journey].filter(Boolean).join(" · ");
+    opEl.textContent = sideOperationText(state, health);
     opEl.hidden = !opEl.textContent;
 
     // Events
@@ -1551,6 +1685,9 @@
         }));
       }
       renderSwitcherAndFleet();
+      // Registry changes can revoke a target while its pane or layer is already open.
+      syncOpening();
+      assetLibrary?.sync();
     } catch {
       if (active === session && id === fleetSerial) {
         fleetById.clear();
@@ -1581,6 +1718,7 @@
       void refreshIntel();
       if (authorVisible()) void author?.refresh();
       void director?.refresh();
+      if (panelTargetAvailable()) void opening?.refresh();
       if (snap.reachability === "online") {
         showStatus("Synced " + (currentGame()?.name || targetId) + " at " + new Date().toLocaleTimeString());
       } else {
@@ -1629,6 +1767,7 @@
     tactics?.reset();
     author?.reset();
     director?.reset();
+    opening?.reset();
     terrainSelect.value = "auto";
     byId("track-filter").value = "";
     byId("track-mobility").value = "all";
@@ -1805,6 +1944,8 @@
         tactics?.reset();
         author?.reset();
         director?.reset();
+        opening?.reset();
+        assetLibrary?.reset();
         renderSelectedGame();
         showStatus("Session data reset for " + targetName + ".", false, "operator-status");
         await refreshSelected();
@@ -1886,7 +2027,9 @@
   });
   assetLibrary = globalThis.AIWarPlacementLibrary.mount({
     svg, pointAt, scheduleDraw, request: requestField,
-    getState: () => ({...mapContext(), visible: assetsVisible(), configured: Boolean(currentGame()?.configured)}),
+    // age and offline let the Place in game pre-check ignore an AI budget from a stale or unreachable game.
+    getState: () => ({...mapContext(), visible: assetsVisible(), configured: panelTargetAvailable(),
+      age: reportAge(), offline: gameOffline()}),
   });
   tactics = globalThis.AIWarTacticalMap.mount({
     svg, getState: tacticalState, pointAt, setPosition: setMapPosition, scheduleDraw,
@@ -1904,11 +2047,34 @@
   director = globalThis.AIWarDashboardDirector.mount({
     getState: () => ({
       ...mapContext(), visible: directorVisible(), configured: Boolean(currentGame()?.configured),
-      scope: mapScope(), age: reportAge(),
-      offline: Boolean(currentSnap && (!currentSnap.sections?.game?.ok || currentSnap.reachability !== "online")),
+      scope: mapScope(), nativeScope: nativeMapScope(), age: reportAge(), offline: gameOffline(),
     }),
     request: requestField, scheduleDraw, showStatus, node, svgNode,
   });
+  // The Readiness pane. An older middleware serves no dashboard-opening.js; the rest of the page works without it.
+  opening = globalThis.AIWarDashboardOpening?.mount({
+    getState: () => ({
+      ...mapContext(), visible: openingVisible(), configured: panelTargetAvailable(),
+      scope: mapScope(), nativeScope: nativeMapScope(), age: reportAge(), offline: gameOffline(),
+    }),
+    request: requestField, scheduleDraw, showStatus, node, svgNode,
+    centerOn: point => {
+      if (!openingVisible() || !panelTargetAvailable() || !mapReady
+          || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return;
+      // Show the post on the map: tick the Readiness layer and, on a phone, switch to the map view.
+      byId("show-opening").checked = true;
+      camera = {x: point.x, y: point.y, span: Math.min(camera.span, 2600)};
+      if (isNarrowViewport()) showMobileView("map");
+      scheduleDraw();
+    },
+  });
+  if (!opening) {
+    // This middleware served no Readiness module: hide its tabs and map toggle instead of showing an empty pane.
+    for (const button of [...sideButtons, ...mobileButtons]) {
+      if (button.dataset.sideView === "opening" || button.dataset.mobileView === "opening") button.hidden = true;
+    }
+    byId("show-opening").closest("label").hidden = true;
+  }
 
   svg.addEventListener("wheel", event => {
     if (!mapReady) return;

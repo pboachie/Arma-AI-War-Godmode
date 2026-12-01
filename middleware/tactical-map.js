@@ -591,8 +591,10 @@
       ui.menu.hidden = false;
       const width = ui.menu.offsetWidth || 240, height = ui.menu.offsetHeight || 320;
       ui.menu.style.left = Math.max(8, Math.min(clientX, view.innerWidth - width - 8)) + "px";
-      // Leave room for the fixed mobile navigation.
-      const bottom = view.innerWidth <= 860 ? 72 : 8;
+      // Leave room for the fixed mobile navigation (two rows of buttons on a phone); measured when shown.
+      const nav = view.innerWidth <= 860 ? doc.getElementById("mobile-nav") : null;
+      const navHeight = nav && !nav.hidden ? Number(nav.getBoundingClientRect?.().height) : 0;
+      const bottom = view.innerWidth <= 860 ? (Number.isFinite(navHeight) && navHeight > 0 ? Math.ceil(navHeight) : 112) + 8 : 8;
       ui.menu.style.top = Math.max(8, Math.min(clientY, view.innerHeight - height - bottom)) + "px";
       items[0].focus({preventScroll: true});
     }

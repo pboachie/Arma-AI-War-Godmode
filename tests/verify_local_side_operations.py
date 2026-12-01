@@ -2,7 +2,15 @@
 
 Run with the project's middleware test Python. The smoke case does not start
 tasks or make model calls. --client keeps the private game open for a join test
-and reports observations, but does not turn them into a gameplay pass.
+and reports observations, but does not turn them into a gameplay pass. --rules
+lets the middleware's deterministic rules start Everon side operations with the
+model disabled; otherwise only --fixture-model can start them.
+
+With --rules the rules offer a route they cannot place against the draw only
+when it is in --blind-routes (default none). Pass --blind-routes sawmill_resupply
+explicitly to exercise the rollout setting. --side-sites installs the operator's
+private side_sites-everon.json in the lane's middleware state, so the rules can
+place both routes against the draw inferred from the first deployed player.
 """
 
 import argparse
@@ -106,7 +114,22 @@ def manifest(addons):
     return records
 
 
-def state_view(state):
+def decision_view(health):
+    """Why the middleware is or is not starting a side operation, and who decides."""
+    side = health.get("side_operations") if isinstance(health, dict) else None
+    if not isinstance(side, dict):
+        return None
+    # next_decision_in_s is left out: it changes every second and would flood the observations.
+    view = {name: side.get(name) for name in
+            ("state", "rules", "model", "routes", "eligible_routes", "allowed_routes", "placed_routes",
+             "valid_routes", "revision")}
+    last = side.get("last_start")
+    view["last_start"] = ({name: last.get(name) for name in ("source", "kind", "route_id", "revision")}
+                          if isinstance(last, dict) else None)
+    return view
+
+
+def state_view(state, health=None):
     """Keep account data, player names/locations, and secrets out of evidence."""
     side = state.get("side_operations")
     if not isinstance(side, dict) or side.get("version") != 1:
@@ -114,7 +137,8 @@ def state_view(state):
     else:
         side = {name: side.get(name) for name in
                 ("version", "session_id", "revision", "routes", "active", "outcomes")}
-    return {"players": state.get("player_count"), "side_operations": side}
+    return {"players": state.get("player_count"), "side_operations": side,
+            "side_operation_decisions": decision_view(health)}
 
 
 @contextmanager
@@ -268,21 +292,27 @@ def check_game(args, steam, addons, lane, name, origin, game_key, admin):
                            if "filesystem: adding package" in line and line.endswith(f"under name {mod.lower()}")]
                 if not pack_seen or not mounted or any(f"'{packed}/'" not in line for line in mounted):
                     raise RuntimeError(f"{name} could not prove {mod} mounted from {packed}")
-            snapshot = state_view(state)
-            side = snapshot["side_operations"]
+            snapshot = state_view(state, api(origin, "/api/health", key=admin))
+            side, decisions = snapshot["side_operations"], snapshot["side_operation_decisions"]
             if args.baseline or stock:
                 if side and side.get("routes"):
                     raise RuntimeError(f"{name} unexpectedly advertises side operations")
+                if decisions and decisions["state"] != "unavailable":
+                    raise RuntimeError(f"{name} middleware reports side-operation decisions")
             else:
                 if not side or not side.get("routes") or side.get("active"):
                     raise RuntimeError("Everon did not advertise an idle, versioned operation capability")
                 if any(route["eligible_players"] != 0 for route in side["routes"]):
                     raise RuntimeError("Player-free server reported an eligible player")
+                if (not decisions or decisions["state"] != "waiting_for_players"
+                        or decisions["rules"] is not args.rules or decisions["routes"] != len(side["routes"])):
+                    raise RuntimeError("Middleware did not report idle side operations with the expected decision source")
             observations.append(snapshot)
             marker_result = "" if with_fixture else "legacy command applied, "
             routes = len(side["routes"]) if side else 0
+            source = ("rules" if args.rules else "fixture model" if with_fixture else "none") if routes else "none"
             print(f"PASS {name} smoke: exact packed game, authenticated bridge, "
-                  f"{marker_result}{routes} side-operation routes", flush=True)
+                  f"{marker_result}{routes} side-operation routes, decision source {source}", flush=True)
 
             if (args.client or args.manual_client) and not stock:
                 client_profile = lane / "client"
@@ -309,7 +339,7 @@ def check_game(args, steam, addons, lane, name, origin, game_key, admin):
                            and (client is None or client.poll() is None)):
                         state = api(origin, "/api/game-state", key=admin)["state"]
                         if state is not None:
-                            snapshot = state_view(state)
+                            snapshot = state_view(state, api(origin, "/api/health", key=admin))
                             if snapshot != observations[-1]:
                                 observations.append(snapshot)
                                 print(json.dumps(snapshot), flush=True)
@@ -334,7 +364,16 @@ def main():
     clients.add_argument("--manual-client", action="store_true", help="Hold the test lane for a user-launched client")
     parser.add_argument("--lan-address", help="Register a passworded manual playtest on a local RFC 1918 interface")
     parser.add_argument("--client-menu", action="store_true", help="Start at the menu for manual direct join")
-    parser.add_argument("--fixture-model", action="store_true", help="Exercise the local provider bridge with fixture choices")
+    deciders = parser.add_mutually_exclusive_group()
+    deciders.add_argument("--fixture-model", action="store_true",
+                          help="Exercise the local provider bridge with fixture choices (rules off)")
+    deciders.add_argument("--rules", action="store_true",
+                          help="Let the middleware's deterministic rules start side operations, model disabled")
+    parser.add_argument("--blind-routes",
+                        help="Routes the rules may start without placing them against the draw "
+                             "(GODMODE_SIDE_OPERATION_BLIND_ROUTES; default none, rollout sawmill_resupply)")
+    parser.add_argument("--side-sites", type=Path,
+                        help="Operator's private side_sites-everon.json, installed in the lane's middleware state")
     parser.add_argument("--client-seconds", type=int, default=180)
     parser.add_argument("--startup-seconds", type=int, default=120)
     args = parser.parse_args()
@@ -350,8 +389,12 @@ def main():
                 raise ValueError
         except ValueError:
             parser.error("--lan-address must be a private LAN IPv4 address")
-    if args.fixture_model and args.baseline:
-        parser.error("The fixture model requires the side-operation-capable candidate")
+    if (args.fixture_model or args.rules) and args.baseline:
+        parser.error("--fixture-model and --rules require the side-operation-capable candidate")
+    if args.blind_routes is not None and not args.rules:
+        parser.error("--blind-routes requires --rules")
+    blind_routes = args.blind_routes if args.blind_routes is not None else "none"
+    side_sites = args.side_sites.resolve(strict=True) if args.side_sites else None
     if os.name != "nt":
         parser.error("Windows Steam retail and Workbench are required")
     steam = Path(os.environ["ProgramFiles(x86)"]) / "Steam/steamapps/common"
@@ -362,13 +405,25 @@ def main():
     (lane / "package-hashes.json").write_text(json.dumps(hashes, indent=2) + "\n", encoding="utf-8")
     for case in (("stock", "everon") if args.case == "both" else (args.case,)):
         key, admin = (secrets.token_urlsafe(36) for _ in range(2))
+        # Pin the side-operation deciders so the shell cannot change what a lane proves: the default
+        # lane starts nothing, --rules starts by the product's rules, and --fixture-model explains every start.
+        state_dir = lane / (case + "-middleware-state")
         env = dict(os.environ, GODMODE_GAME_API_KEY=key, GODMODE_API_KEY=admin, LLM_PROVIDER="disabled",
-                   GODMODE_STATE_DIR=str(lane / (case + "-middleware-state")), GODMODE_RECORD_REPLAYS="false",
+                   GODMODE_STATE_DIR=str(state_dir), GODMODE_RECORD_REPLAYS="false",
                    RCON_ENABLED="false", SERVER_CONTROL_ENABLED="false", CORS_ORIGINS="",
-                   FALLBACK_PROVIDER="", PYTHON_DOTENV_DISABLED="1")
+                   FALLBACK_PROVIDER="", PYTHON_DOTENV_DISABLED="1",
+                   GODMODE_SIDE_OPERATION_RULES="on" if args.rules else "off",
+                   GODMODE_SIDE_OPERATION_MODEL_DEADLINE_S="30", GODMODE_SIDE_OPERATION_ROUTES="",
+                   GODMODE_SIDE_OPERATION_BLIND_ROUTES=blind_routes)
         port = free_port(socket.SOCK_STREAM)
         origin = f"http://127.0.0.1:{port}"
         with ExitStack() as stack:
+            if side_sites is not None and case == "everon":
+                installed = state_dir / "opening_state" / "private" / "side_sites-everon.json"
+                installed.parent.mkdir(parents=True)
+                # The site coordinates are private run-time data: leave no copy in the evidence lane.
+                stack.callback(installed.unlink, missing_ok=True)
+                installed.write_bytes(side_sites.read_bytes())
             if args.fixture_model and case == "everon":
                 fixture_url = stack.enter_context(fixture_provider(origin, admin, lane / "fixture-decisions.jsonl"))
                 env.update(LLM_PROVIDER="ollama", LLM_MODEL="aiwar-local-fixture", OLLAMA_BASE_URL=fixture_url,

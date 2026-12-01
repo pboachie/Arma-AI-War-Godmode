@@ -18,10 +18,14 @@
  *  - Fleet overview isolation (live Everon, live Arland, offline peer, misconfigured entry)
  *  - Late-reply race protection when rapidly switching games
  *  - Desktop (1280x800) AND narrow phone (360x740 and 412x915) layouts with zero horizontal overflow
+ *  - The Assets and Readiness panes render on screen (client rects, not only the hidden property) and the
+ *    nine-button phone navigation keeps its room
+ *
+ * Focused runs: --assets-only (Assets flow) and --readiness-only (Assets flow, Readiness pane, phone navigation).
  */
 
 const assert = require("node:assert/strict");
-const {spawn} = require("node:child_process");
+const {spawn, spawnSync} = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -40,6 +44,8 @@ const HUB_ADMIN = "e2e_hub_admin_key_" + "a".repeat(32);
 const HUB_GAME = "e2e_hub_game_key_" + "g".repeat(32);
 const PEER_ADMIN = "e2e_peer_admin_key_" + "b".repeat(32);
 const PEER_GAME = "e2e_peer_game_key_" + "h".repeat(32);
+// The first read of a remote peer through the hub can take several 10 s refresh rounds on a busy machine.
+const PEER_WAIT_MS = 45000;
 const ARLAND_SCOPE = {
   version: 1, session_id: "arland-e2e", terrain_id: "arland", scenario_id: "conflict",
   bounds: {min_x: 0, min_z: 0, max_x: 4096, max_z: 4096}, revision: 0, nodes: [],
@@ -151,6 +157,13 @@ class CDPClient {
   }
 }
 
+// Rendered on screen, not only un-hidden: a pane inside a hidden ancestor has no client rects.
+function paneRendered(id) {
+  return "(() => { const el = document.getElementById(" + JSON.stringify(id) + ");"
+    + " if (!el) return false; const box = el.getBoundingClientRect();"
+    + " return el.getClientRects().length > 0 && box.width > 0 && box.height > 0; })()";
+}
+
 function worldToClient(cdp, x, z) {
   return cdp.eval("(() => {"
     + "const svg = document.getElementById('battle-map');"
@@ -180,9 +193,36 @@ function touch(cdp, type, point) {
   });
 }
 
+// Killing the launched executable does not always end a Chromium or Edge process tree on Windows; ask the browser
+// itself to close over its own DevTools endpoint first.
+async function closeBrowser(port) {
+  if (!port) return;
+  try {
+    const version = await (await fetch(`http://127.0.0.1:${port}/json/version`, {signal: AbortSignal.timeout(3000)})).json();
+    const browser = new CDPClient(version.webSocketDebuggerUrl);
+    await browser.ready;
+    await browser.send("Browser.close").catch(() => {});
+    browser.close();
+    await new Promise(r => setTimeout(r, 500));
+  } catch {}
+}
+
+// Windows fallback: stop any browser process still using this run's own profile directory (and nothing else).
+function stopProfileProcesses(dir) {
+  if (process.platform !== "win32") return;
+  const script = "$d = $env:AIWAR_E2E_PROFILE; Get-CimInstance Win32_Process | Where-Object {"
+    + " $_.CommandLine -and $_.CommandLine.Contains($d) -and $_.Name -match '^(msedge|chrome|chromium)\\.exe$' }"
+    + " | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+  try {
+    spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+      {env: {...process.env, AIWAR_E2E_PROFILE: dir}, stdio: "ignore", timeout: 30000});
+  } catch {}
+}
+
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "arma-e2e-"));
   const procs = [];
+  let browserPort = 0;
   const consoleErrors = [], pageErrors = [], refreshResponses = [];
   let fixtureIntelligence;
   const middlewareLogs = new Map();
@@ -275,9 +315,10 @@ async function main() {
       GODMODE_GAMES_FILE: gamesFile,
     });
 
+    // Importing the middleware can take half a minute on a busy machine.
     await Promise.all([
-      waitForHttp(`http://127.0.0.1:${peerPort}/health`),
-      waitForHttp(`http://127.0.0.1:${hubPort}/health`),
+      waitForHttp(`http://127.0.0.1:${peerPort}/health`, 90000),
+      waitForHttp(`http://127.0.0.1:${hubPort}/health`, 90000),
     ]);
     const hubOrigin = "http://127.0.0.1:" + hubPort;
     const peerOrigin = "http://127.0.0.1:" + peerPort;
@@ -369,6 +410,7 @@ async function main() {
     const browserPath = findBrowser();
     const userDataDir = path.join(tmpDir, "browser-profile");
     fs.mkdirSync(userDataDir, {recursive: true});
+    browserPort = cdpPort;
     browserProc = spawn(browserPath, [
       "--headless=new",
       "--disable-gpu",
@@ -454,8 +496,8 @@ async function main() {
 
     // The same unlocked document switches to Arland's calibrated relief.
     await cdp.eval(`document.querySelector('#game-tabs [data-game-id="arland"]').click()`);
-    await cdp.waitUntil("document.getElementById('kpi-players').textContent.includes('2 / 16')", "Arland KPI loaded");
-    await cdp.waitUntil("document.getElementById('basemap').getAttribute('href')?.startsWith('blob:') && document.querySelectorAll('#marker-layer [data-track]').length === 3", "Arland relief and tracks");
+    await cdp.waitUntil("document.getElementById('kpi-players').textContent.includes('2 / 16')", "Arland KPI loaded", PEER_WAIT_MS);
+    await cdp.waitUntil("document.getElementById('basemap').getAttribute('href')?.startsWith('blob:') && document.querySelectorAll('#marker-layer [data-track]').length === 3", "Arland relief and tracks", PEER_WAIT_MS);
     const arlandCheck = await cdp.eval(`(() => ({
       title: document.getElementById('header-title').textContent,
       color: document.getElementById('basemap').getAttribute('filter'),
@@ -495,7 +537,10 @@ async function main() {
       {name: "Editor GameMode Fixture", kind: "component", source: "Active GameMode", resource: ""},
     ]})).next_offset, -1);
     await cdp.eval("document.querySelector('[data-side-view=assets]').click()");
-    await cdp.waitUntil("document.querySelector('#asset-results').textContent.includes('Addon Courier Van')", "peer catalog loaded in sidebar");
+    await cdp.waitUntil("document.querySelector('#asset-results').textContent.includes('Addon Courier Van')", "peer catalog loaded in sidebar", PEER_WAIT_MS);
+    // Rendered, not only un-hidden: the Assets pane is a sibling of the Author pane, not nested in it.
+    assert.equal(await cdp.eval(paneRendered("view-assets")), true, "Assets pane must render on desktop");
+    assert.equal(await cdp.eval(paneRendered("view-author")), false, "Author pane is hidden while Assets is open");
     const assetDrop = await cdp.eval("(" + (() => {
       const button = document.querySelector("#asset-results [data-asset-id='0']");
       const svg = document.getElementById("battle-map");
@@ -528,14 +573,35 @@ async function main() {
     assert.deepEqual((await hubAssets.json()).placements, [], "peer action never reached the hub's game");
     await cdp.eval("document.querySelector('#asset-results [data-asset-id=\"1\"]').click()");
     assert.equal(await cdp.eval("document.getElementById('asset-placement').hidden"), true);
+    // Keep Assets selected through both switches. The old game's private catalog and write controls
+    // must clear immediately, and the restored game must reload without reopening the tab.
+    const gatedAssets = await cdp.eval(`(() => {
+      document.querySelector('#game-tabs [data-game-id="bad-target"]').click();
+      return {visible: ${paneRendered("view-assets")}, results: document.getElementById('asset-results').childElementCount,
+        hidden: document.getElementById('asset-placement').hidden, disabled: document.getElementById('asset-submit').disabled};
+    })()`);
+    assert.deepEqual(gatedAssets, {visible: true, results: 0, hidden: true, disabled: true});
+    await syncAssets({offset: -1});
+    await cdp.eval("document.querySelector('#game-tabs [data-game-id=arland]').click()");
+    await cdp.waitUntil("document.querySelector('#asset-results').textContent.includes('Addon Courier Van')",
+      "peer catalog reloads without reopening Assets", PEER_WAIT_MS);
     await cdp.eval("document.querySelector('[data-side-view=situation]').click()");
 
     if (process.argv.includes("--assets-only")) {
+      const oldBundle = await cdp.eval(`!globalThis.AIWarDashboardOpening && (() => ({
+        desktop: document.querySelector('[data-side-view=opening]').hidden,
+        phone: document.querySelector('[data-mobile-view=opening]').hidden,
+        layer: document.getElementById('show-opening').closest('label').hidden,
+      }))()`);
+      if (oldBundle) assert.deepEqual(oldBundle, {desktop: true, phone: true, layer: true});
       await syncAssets({offset: -1});
       await cdp.send("Emulation.setDeviceMetricsOverride", {width: 360, height: 740, deviceScaleFactor: 1, mobile: true});
       await cdp.send("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 1});
       await cdp.eval("document.querySelector('[data-mobile-view=assets]').click()");
       await cdp.waitUntil("!document.getElementById('view-assets').hidden && document.querySelector('#asset-results [data-asset-id=\"0\"]')", "mobile asset library");
+      assert.equal(await cdp.eval(paneRendered("view-assets")), true, "Assets pane must render on a phone");
+      assert.equal(await cdp.eval("!document.getElementById('map-column').classList.contains('mobile-hidden')"), true,
+        "Assets keeps the map on a phone");
       await cdp.eval("document.querySelector('#asset-results [data-asset-id=\"0\"]').click(); document.getElementById('battle-map').scrollIntoView({block:'center'});");
       const tap = await cdp.eval("(() => {const b=document.getElementById('battle-map').getBoundingClientRect(); return [b.left+b.width/2,b.top+b.height/2]})()");
       await touch(cdp, "touchStart", tap);
@@ -548,6 +614,65 @@ async function main() {
       assert.deepEqual(pageErrors, [], "The asset flow must not cause browser exceptions");
       assert.deepEqual(consoleErrors, [], "The asset flow must not cause console errors");
       console.log("PASS: Fleet-scoped asset drag, preview, placement, and game receipt");
+      return;
+    }
+
+    // Readiness: its own tab and pane, a pill from the game's echo (never from the setting alone), and a map toggle.
+    // A peer without a Core runtime reads "Not supported by this Core" (or "not negotiated" once its report is
+    // stale); a peer middleware without the Readiness view reads "Not supported by this game's middleware".
+    assert.equal(await cdp.eval("typeof globalThis.AIWarDashboardOpening?.mount"), "function", "Readiness module served");
+    await cdp.eval("document.querySelector('[data-side-view=opening]').click(); window.scrollTo(0,0);");
+    const readinessPill = "document.getElementById('opening-pill')?.textContent || ''";
+    await cdp.waitUntil("(" + readinessPill + ") && !/^(Waiting|Loading…|Readiness unavailable)$/.test(" + readinessPill + ")",
+      "Readiness pill reports the selected game", 15000);
+    const readiness = await cdp.eval(`(() => ({
+      rendered: ${paneRendered("view-opening")},
+      pill: document.getElementById('opening-pill').textContent,
+      context: document.getElementById('opening-context').textContent,
+      target: document.getElementById('opening-target').textContent,
+      pressed: document.querySelector('[data-side-view=opening]').getAttribute('aria-pressed'),
+      otherPanes: ['view-situation', 'view-assets', 'view-author', 'view-director'].filter(id => !document.getElementById(id).hidden),
+      toggle: document.getElementById('show-opening').checked,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+    }))()`);
+    assert.equal(readiness.rendered, true, "Readiness pane must render on desktop");
+    assert.match(readiness.pill, /^(Not supported by this Core|Set to \w+ · not negotiated|Not supported by this game's middleware)$/,
+      JSON.stringify(readiness));
+    assert.ok(readiness.context.length > 0, "Readiness explains its state");
+    assert.match(readiness.target, /Arland Conflict/);
+    assert.equal(readiness.pressed, "true");
+    assert.deepEqual(readiness.otherPanes, []);
+    assert.equal(readiness.toggle, false, "the Readiness map layer starts off");
+    assert.equal(readiness.overflowX, false, "Readiness must not overflow the desktop page");
+    await cdp.eval("document.getElementById('show-opening').click()");
+    assert.equal(await cdp.eval("document.getElementById('opening-layer').childElementCount"), 0,
+      "no runtime, nothing drawn on the Readiness layer");
+    await cdp.eval("document.getElementById('show-opening').click()");
+    await cdp.eval("document.querySelector('[data-side-view=situation]').click()");
+    assert.equal(await cdp.eval(paneRendered("view-opening")), false);
+
+    if (process.argv.includes("--readiness-only")) {
+      for (const [w, h] of [[360, 740], [412, 915]]) {
+        await cdp.send("Emulation.setDeviceMetricsOverride", {width: w, height: h, screenWidth: w, screenHeight: h,
+          deviceScaleFactor: 2, mobile: true});
+        await cdp.waitUntil(`window.innerWidth <= ${w}`, `viewport resized to ${w}px`);
+        for (const tab of ["opening", "assets", "director", "map"]) {
+          const res = await cdp.eval(`(() => {
+            document.querySelector('[data-mobile-view="${tab}"]').click();
+            const nav = document.getElementById('mobile-nav').getBoundingClientRect();
+            const main = parseFloat(getComputedStyle(document.querySelector('main.wrap')).paddingBottom);
+            return {overflowX: document.documentElement.scrollWidth > window.innerWidth, navHeight: nav.height, main,
+              buttons: [...document.querySelectorAll('#mobile-nav button')].filter(b => !b.hidden).map(b => b.getBoundingClientRect().height)};
+          })()`);
+          assert.equal(res.overflowX, false, `${tab} view overflowed at ${w}px`);
+          assert.ok(res.main >= res.navHeight, `page keeps room for the ${res.navHeight}px phone navigation (${res.main}px)`);
+          assert.ok(res.buttons.length === 9 && res.buttons.every(height => height >= 44), JSON.stringify(res.buttons));
+          if (tab !== "map") assert.equal(await cdp.eval(paneRendered("view-" + tab)), true, `${tab} renders at ${w}px`);
+        }
+      }
+      assert.deepEqual(pageErrors, [], "The Readiness flow must not cause browser exceptions");
+      assert.deepEqual(consoleErrors, [], "The Readiness flow must not cause console errors");
+      console.log("PASS: Readiness pane, Assets pane and nine-button phone navigation render without overflow");
       return;
     }
 
@@ -833,7 +958,7 @@ async function main() {
       })()`);
       await cdp.waitUntil("document.getElementById('header-title').textContent === 'Everon Operations'", `mobile switch to Everon at ${w}px`);
 
-      for (const tab of ["fleet", "situation", "operations", "author", "director", "controls"]) {
+      for (const tab of ["fleet", "situation", "operations", "author", "assets", "director", "opening", "controls"]) {
         const res = await cdp.eval(`(() => {
           document.querySelector('[data-mobile-view="${tab}"]').click();
           return {
@@ -847,6 +972,7 @@ async function main() {
           };
         })()`);
         assert.equal(res.overflowX, false, `${tab} view overflowed at ${w}px (${res.scrollWidth} > ${res.innerWidth})`);
+        assert.equal(await cdp.eval(paneRendered("view-" + tab)), true, `${tab} pane renders at ${w}px`);
         if (tab === "controls") {
           assert.equal(res.chatVisible, true, "Game Master chat should be accessible in mobile Controls view");
         }
@@ -870,10 +996,20 @@ async function main() {
     throw error;
   } finally {
     if (cdp) cdp.close();
+    await closeBrowser(browserProc ? browserPort : 0);
     if (browserProc) try { browserProc.kill(); } catch {}
+    if (browserProc) stopProfileProcesses(path.join(tmpDir, "browser-profile"));
     for (const p of procs) try { p.kill(); } catch {}
     await new Promise(r => setTimeout(r, 250));
-    try { fs.rmSync(tmpDir, {recursive: true, force: true}); } catch {}
+    // A browser profile can stay locked while the process tree exits: retry for at most 30 s.
+    for (let attempt = 0; attempt < 60; attempt++) {
+      try {
+        fs.rmSync(tmpDir, {recursive: true, force: true});
+        break;
+      } catch {
+        await new Promise(r => setTimeout(r, 500));
+      }
+    }
   }
 }
 

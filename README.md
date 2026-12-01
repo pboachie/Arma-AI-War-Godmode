@@ -49,13 +49,15 @@ Pick a server in **Fleet** to see its reports, tactical map, AI decisions, chat,
 
 Use **Author** on the same page to place and manage Dynamic World hold zones or hidden discoveries. Live placement needs a compatible match. Map orders and authoring do not require a model. Bookmarks under `/dashboard/field-intelligence` open the same dashboard and preserve the selected game.
 
+With the unreleased Core 1.0.15 and middleware v3.1.0 pair, open **Readiness** for the selected game. Check the reported draw, post staffing and AI budget, and tell a saved mode or proposed plan from what the game confirms. The keeper and planner work with the model disabled. [Readiness walkthrough](docs/DASHBOARD.md#check-that-a-server-is-ready-for-players)
+
 When managing multiple isolated Arma servers, configure `GODMODE_GAMES_FILE` (or `GODMODE_GAMES_JSON`) on the
 hub middleware to switch servers, inspect fleet health, view Everon satellite or Arland relief maps, and issue per-game broadcast, weather, and time controls. Other terrains can use a metric grid. [Dashboard walkthrough](docs/DASHBOARD.md) · [Fleet configuration](docs/OPERATIONS.md#multi-server-fleet-mode)
 
 ## Play a match with the addon
 
 1. Install the Arma Reforger dedicated server separately using SteamCMD. Generate a private server config and verify the vanilla server before adding the mod. [Dedicated-server setup](docs/SERVER_SETUP.md)
-2. Pin Core 1.0.11 and choose stock Conflict, the Everon 1.2.0 scenario, or Relay Rush 1.0.0. Set the game key and middleware URL in the dedicated server profile. [Exact Workshop pins and bridge setup](docs/ADDON_SETUP.md) · [Relay Rush rules and hosting](docs/RELAY_RUSH.md)
+2. Choose stock Conflict, the Everon 1.2.0 scenario, or Relay Rush 1.0.0. Use the last qualified published Core for hosting, or pin the Core 1.0.15 candidate for isolated readiness checks. Set the game key and middleware URL in the dedicated server profile. [Exact pins and bridge setup](docs/ADDON_SETUP.md) · [Relay Rush rules and hosting](docs/RELAY_RUSH.md)
 3. Once you are ready for model calls, set `LLM_PROVIDER` and the matching provider credential in `middleware/.env`, then recreate the middleware container. This may send in-game state to your configured provider and incur charges. [Provider setup and verification](docs/SERVER_SETUP.md#enable-a-provider)
 
 For updates, backups, rollback, or troubleshooting, see the [operator runbook](docs/OPERATIONS.md). For credential boundaries and private vulnerability reporting, see [Security](SECURITY.md). For tests and dependency maintenance, see the [development guide](docs/DEVELOPMENT.md).

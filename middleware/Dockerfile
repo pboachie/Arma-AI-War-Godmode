@@ -20,6 +20,10 @@ COPY --chmod=0444 dashboard.js placeables.py dynamic_world.py intel_orders.py ma
 COPY --chmod=0444 tactical-map.html tactical-map.css tactical-map.js \
      dashboard-author.html dashboard-author.css dashboard-author.js dashboard-director.html dashboard-director.js \
      dashboard-placeables.html dashboard-placeables.css dashboard-placeables.js ./
+COPY --chmod=0444 opening_wire.py opening_exchange.py opening_census.py terrain_atlas.py \
+     opening_planner.py opening_learner.py opening_profiles.py starter_keeper.py \
+     everon-atlas.json everon-atlas.NOTICE.md arland-atlas.json arland-atlas.NOTICE.md \
+     dashboard-opening.html dashboard-opening.css dashboard-opening.js ./
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

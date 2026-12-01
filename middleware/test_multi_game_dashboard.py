@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib.util
 import json
@@ -53,6 +54,11 @@ def _load_server_module(name: str, env: dict[str, str], monkeypatch):
         "GODMODE_SCENARIO_NAME", "GODMODE_TERRAIN_NAME", "GODMODE_TERRAIN_SIZE",
         "GODMODE_TERRAIN_GRID_STEP", "GODMODE_MAX_PLAYERS",
         "GODMODE_GAMES_JSON", "GODMODE_GAMES_FILE",
+        "GODMODE_OPENING_MODE", "GODMODE_LEDGER_MODE", "GODMODE_OPENING_LEARNING",
+        "GODMODE_OPENING_LATE_SCALE", "GODMODE_OPENING_CLEAR_WIRE",
+        "GODMODE_STARTER_KEEPER", "GODMODE_STARTER_LEGACY_ARM", "GODMODE_DIRECTOR_DRAW_SECTORS",
+        "GODMODE_SIDE_OPERATION_RULES", "GODMODE_SIDE_OPERATION_MODEL_DEADLINE_S",
+        "GODMODE_SIDE_OPERATION_ROUTES", "GODMODE_SIDE_OPERATION_BLIND_ROUTES",
     ):
         monkeypatch.delenv(key, raising=False)
     for key, val in env.items():
@@ -199,16 +205,20 @@ def test_one_private_dashboard_shell_and_a_narrow_legacy_redirect(monkeypatch, t
             "tactical-map.html", "tactical-map.css", "tactical-map.js",
             "dashboard-author.html", "dashboard-author.css", "dashboard-author.js",
             "dashboard-director.html", "dashboard-director.js", "dashboard-placeables.html",
-            "dashboard-placeables.css", "dashboard-placeables.js", "dashboard.js")}
+            "dashboard-placeables.css", "dashboard-placeables.js",
+            "dashboard-opening.html", "dashboard-opening.css", "dashboard-opening.js", "dashboard.js")}
         for name, text in assets.items():
             assert html.count(text) == 1, name
         style = html[html.index("<style"):html.index("</style>")]
         assert assets["tactical-map.css"] in style and assets["dashboard-author.css"] in style
+        assert assets["dashboard-opening.css"] in style
         script = "\n".join(assets[name] for name in (
-            "tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard-placeables.js", "dashboard.js"))
-        assert script in html[html.index("<script"):]
+            "tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard-placeables.js",
+            "dashboard-opening.js", "dashboard.js"))
+        inline_script = re.search(r"<script\b[^>]*>(.*?)</script>", html, flags=re.DOTALL)
+        assert inline_script and script in inline_script.group(1)
         for marker in ("GODMODE_CSP_NONCE", "GODMODE_DASHBOARD_SCRIPT", "GODMODE_TACTICAL_MAP_",
-                       "GODMODE_DASHBOARD_AUTHOR_", "GODMODE_DASHBOARD_DIRECTOR_"):
+                       "GODMODE_DASHBOARD_AUTHOR_", "GODMODE_DASHBOARD_DIRECTOR_", "GODMODE_DASHBOARD_OPENING_"):
             assert marker not in html, marker
         for secret in (HUB_ADMIN, HUB_GAME):
             assert secret not in html
@@ -625,46 +635,443 @@ def test_live_two_backend_isolation_auth_writes_outage_and_allowlist(monkeypatch
         peer_server.stop()
 
 
-def test_packaging_and_docker_include_paths_match_dashboard_assets():
-    """Verify Dockerfile, .dockerignore, and release packager all ship every required dashboard file."""
-    dockerfile = (ROOT / "middleware" / "Dockerfile").read_text(encoding="utf-8")
-    dockerignore = (ROOT / "middleware" / ".dockerignore").read_text(encoding="utf-8")
+# Packaging. The files that must ship are derived from what the middleware loads at run
+# time, so a new module, dashboard asset or data file cannot be left out of the image
+# (Dockerfile COPY lines), its build context (.dockerignore) or the release bundle
+# (VPS_FILES) without this test naming it. Whatever the derivation cannot follow (a module
+# loaded by name, a package directory, an ADD, a wildcard ignore rule) is reported as well,
+# so the check fails closed instead of passing on a file it never saw.
+MIDDLEWARE = ROOT / "middleware"
+# Image files stay readable by the non-root user whatever the checkout umask.
+IMAGE_COPY_FLAG = "--chmod=0444"
+# The hosted build reads these from the release bundle besides the files it copies.
+BUILD_INPUTS = ("compose.yml", "middleware/Dockerfile", "middleware/.dockerignore")
+# Calls that load a module by a name the import walk cannot follow.
+DYNAMIC_IMPORT_CALLS = ("import_module", "__import__", "spec_from_file_location")
+
+
+def _parse_module(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def _call_name(func) -> str | None:
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return func.id if isinstance(func, ast.Name) else None
+
+
+def _runtime_modules(middleware: Path) -> tuple[set[str], list[str]]:
+    """server.py and every middleware module it imports, followed transitively (optional and
+    function-level imports included), plus every module load the walk cannot follow."""
+    found, pending, problems = set(), ["server"], set()
+    while pending:
+        module = pending.pop()
+        if module in found:
+            continue
+        found.add(module)
+        for node in ast.walk(_parse_module(middleware / f"{module}.py")):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names = [node.module]
+            else:
+                if isinstance(node, ast.Call) and _call_name(node.func) in DYNAMIC_IMPORT_CALLS:
+                    problems.add(f"{module}.py: loads a module by name with {_call_name(node.func)}(); "
+                                 "import it statically so packaging can follow it")
+                continue
+            for name in (name.partition(".")[0] for name in names):
+                if (middleware / f"{name}.py").is_file():
+                    pending.append(name)
+                elif (middleware / name / "__init__.py").is_file():
+                    problems.add(f"{name}/: a package imported by {module}.py; packaging follows single-file modules only")
+    return {f"{module}.py" for module in found}, sorted(problems)
+
+
+def _module_literal(tree: ast.Module, name: str):
+    """The value server.py binds to name, read without importing it. Exactly one plain
+    module-level binding: a second or augmented binding would hide files from this test."""
+    bindings = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id == name for target in targets):
+            bindings.append(node)
+    assert (len(bindings) == 1 and any(node is bindings[0] for node in tree.body)
+            and not isinstance(bindings[0], ast.AugAssign) and bindings[0].value is not None), (
+        f"server.py must bind {name} exactly once, at module level, so packaging can be checked")
+    try:
+        return ast.literal_eval(bindings[0].value)
+    except ValueError as exc:
+        raise AssertionError(f"{name} in server.py must stay a literal so packaging can be checked") from exc
+
+
+def _dashboard_files(server: ast.Module) -> set[str]:
+    """The shell plus every fragment and script that _render_dashboard() inlines."""
+    fragments = _module_literal(server, "_DASHBOARD_FRAGMENTS")
+    scripts = _module_literal(server, "_DASHBOARD_SCRIPTS")
+    return {"dashboard.html", *(name for _marker, name in fragments), *scripts}
+
+
+def _is_bare_file_name(name) -> bool:
+    """A plain name in middleware/: no directory part and no wildcard."""
+    return isinstance(name, str) and name not in ("", ".", "..") and not any(char in name for char in "/\\*?[")
+
+
+def _atlas_files(value) -> set[str]:
+    assert isinstance(value, tuple) and value, "terrain_atlas.ATLAS_FILES must be a non-empty tuple"
+    for name in value:
+        assert _is_bare_file_name(name), f"terrain_atlas.ATLAS_FILES entry {name!r} must be a bare file name"
+    return set(value)
+
+
+def _data_files() -> set[str]:
+    """Static files read at run time: the terrain map images and, once the module exists, the terrain atlases."""
+    from terrain_maps import TERRAINS
+
+    files = {profile.image for profile in TERRAINS.values() if profile.image}
+    if (MIDDLEWARE / "terrain_atlas.py").is_file():
+        files |= _atlas_files(importlib.import_module("terrain_atlas").ATLAS_FILES)
+    return files
+
+
+def _dockerfile_copies(text: str) -> tuple[list[tuple[bool, list[str], list[str]]], list[str]]:
+    """(in the final stage, flags, sources) for every COPY that reads the build context, plus
+    every instruction that would put a file somewhere this check cannot see."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    instructions = [line.split() for line in re.sub(r"\\[ \t]*\n", " ", "\n".join(lines)).splitlines()]
+    instructions = [words for words in instructions if words]
+    stages = [index for index, words in enumerate(instructions) if words[0].upper() == "FROM"]
+    assert stages, "middleware/Dockerfile has no FROM instruction"
+    # hypercorn imports server.py from the final working directory, and server.py reads
+    # every asset beside itself (_SOURCE_DIR), so every shipped file must land there.
+    workdirs = [words[-1].rstrip("/") or "/" for index, words in enumerate(instructions)
+                if index > stages[-1] and words[0].upper() == "WORKDIR"]
+    app_dir = workdirs[-1] if workdirs else None
+    copies, problems, workdir = [], [], None
+    if app_dir is None:
+        problems.append("middleware/Dockerfile: the final stage sets no WORKDIR")
+    for index, words in enumerate(instructions):
+        keyword, final = words[0].upper(), index > stages[-1]
+        if keyword == "WORKDIR" and final:
+            workdir = words[-1].rstrip("/") or "/"
+        elif keyword == "ADD":
+            problems.append(f"ADD {' '.join(words[1:])}: use COPY in middleware/Dockerfile so packaging can be checked")
+        elif keyword == "COPY":
+            flags = [word for word in words[1:] if word.startswith("--")]
+            paths = [word for word in words[1:] if not word.startswith("--")]
+            if any(flag.startswith("--from=") for flag in flags):
+                continue
+            if len(paths) < 2:
+                problems.append(f"COPY {' '.join(words[1:])}: needs sources and a destination in middleware/Dockerfile")
+                continue
+            if final and app_dir is not None:
+                target = workdir if paths[-1] in (".", "./") else paths[-1].rstrip("/") or "/"
+                if target != app_dir:
+                    problems.append(f"COPY to {paths[-1]}: lands in {target or 'no WORKDIR'}, "
+                                    f"not {app_dir} where server.py runs")
+            copies.append((final, flags, paths[:-1]))
+    return copies, problems
+
+
+def _dockerignore_allowed(text: str) -> tuple[list[str], list[str]]:
+    """Names admitted by the deny-all .dockerignore, one per `!name` line, plus every rule this
+    check cannot evaluate. After the leading `**` only exact names may follow (`!name` admits
+    it, a bare `name` excludes it again): a wildcard could exclude a shipped file again
+    without naming it, so it is refused."""
+    rules = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    problems = []
+    if rules[:1] == ["**"]:
+        rules = rules[1:]
+    else:
+        problems.append("middleware/.dockerignore: must start with ** (exclude everything)")
+    state, admitted = {}, []
+    for rule in rules:
+        allow = rule.startswith("!")
+        name = rule[1:].strip() if allow else rule
+        if not _is_bare_file_name(name):
+            problems.append(f"{rule}: only exact names may follow ** in middleware/.dockerignore")
+            continue
+        state[name] = allow
+        if allow:
+            admitted.append(name)
+    return [name for name in admitted if state[name]], problems
+
+
+def _load_packager(path: Path):
+    spec = importlib.util.spec_from_file_location("_mg_package_release", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _duplicates(names) -> list[str]:
+    seen, repeated = set(), set()
+    for name in names:
+        (repeated if name in seen else seen).add(name)
+    return sorted(repeated)
+
+
+def _packaging_problems(root: Path, data: set[str]) -> list[str]:
+    """Every gap between what the middleware at root loads and the three allowlists, one line each."""
+    middleware = root / "middleware"
+    server = _parse_module(middleware / "server.py")
+    modules, problems = _runtime_modules(middleware)
+    notices = {path.name for path in middleware.glob("*.NOTICE.md")}
+    required = modules | _dashboard_files(server) | data | notices
+
+    copies, dockerfile_problems = _dockerfile_copies((middleware / "Dockerfile").read_text(encoding="utf-8"))
+    allowed, ignore_problems = _dockerignore_allowed((middleware / ".dockerignore").read_text(encoding="utf-8"))
+    problems += dockerfile_problems + ignore_problems
+    packager = _load_packager(root / "scripts" / "package_release.py")
+    image = [name for final, _flags, sources in copies if final for name in sources]
+    context = [name for _final, _flags, sources in copies for name in sources]
+    bundle = [path.removeprefix("middleware/") for path in packager.VPS_FILES if path.startswith("middleware/")]
+
+    for final, flags, sources in copies:
+        if final and IMAGE_COPY_FLAG not in flags:
+            problems.append(f"COPY {' '.join(sources)}: missing {IMAGE_COPY_FLAG} in middleware/Dockerfile")
+    for label, names in (("the middleware/Dockerfile COPY lines", context),
+                         ("middleware/.dockerignore", allowed), ("VPS_FILES", packager.VPS_FILES)):
+        problems.extend(f"{name}: listed twice in {label}" for name in _duplicates(names))
+    for name in sorted(required):
+        if not (middleware / name).is_file():
+            problems.append(f"{name}: missing from middleware/")
+        if name not in image:
+            problems.append(f"{name}: missing from the middleware/Dockerfile COPY lines")
+    # Everything the Dockerfile reads from the build context, the builder's requirements.txt included.
+    for name in sorted({*required, *context}):
+        if name not in allowed:
+            problems.append(f"{name}: missing from middleware/.dockerignore (!{name})")
+        if name not in bundle:
+            problems.append(f"{name}: missing from VPS_FILES in scripts/package_release.py (middleware/{name})")
+    problems.extend(f"{name}: not a plain file name in the middleware/Dockerfile COPY lines"
+                    for name in sorted(set(context)) if not _is_bare_file_name(name))
+    # A notice listed among the data files is already required above.
+    for name in sorted(name for name in data if not name.endswith(".NOTICE.md")):
+        notice = f"{Path(name).stem}.NOTICE.md"
+        if notice not in notices:
+            problems.append(f"{name}: missing its co-located middleware/{notice}")
+    problems.extend(f"{path}: missing from VPS_FILES in scripts/package_release.py (the hosted build reads it)"
+                    for path in BUILD_INPUTS if path not in packager.VPS_FILES)
+    for path in packager.VPS_FILES:
+        if not (root / path).is_file():
+            problems.append(f"{path}: listed in VPS_FILES but missing from the repository")
+        lowered = path.lower()
+        if (lowered in packager.ADDON_BUILD_FILES or lowered.startswith(packager.ADDON_PREFIXES)
+                or lowered.endswith(packager.ADDON_SUFFIXES)):
+            problems.append(f"{path}: the release packager refuses addon sources and build assets")
+    return problems
+
+
+def test_packaged_files_are_complete():
+    """Every file the middleware loads at run time ships in the image, its build context and the release bundle."""
+    problems = _packaging_problems(ROOT, _data_files())
+    assert not problems, "Packaging allowlists are incomplete:\n" + "\n".join(problems)
+
+    dockerfile = (MIDDLEWARE / "Dockerfile").read_text(encoding="utf-8")
+    dockerignore = (MIDDLEWARE / ".dockerignore").read_text(encoding="utf-8")
     packager_text = (ROOT / "scripts" / "package_release.py").read_text(encoding="utf-8")
-
-    required_middleware_files = (
-        "server.py",
-        "auth.py",
-        "game_registry.py",
-        "match_director.py",
-        "director_choice.py",
-        "dashboard.html",
-        "dashboard.js",
-        "dashboard-author.css",
-        "dashboard-author.html",
-        "dashboard-author.js",
-        "tactical-map.css",
-        "tactical-map.html",
-        "tactical-map.js",
-        "dashboard-director.html",
-        "dashboard-director.js",
-        "director_choice.py",
-        "match_director.py",
-        "operator_chat_actions.py",
-        "everon-map.jpg",
-        "everon-map.NOTICE.md",
-    )
-    for name in required_middleware_files:
-        assert name in dockerfile, f"Missing {name} in middleware/Dockerfile"
-        assert f"!{name}" in dockerignore, f"Missing !{name} in middleware/.dockerignore"
-        assert f'"middleware/{name}"' in packager_text, f"Missing middleware/{name} in scripts/package_release.py"
-        assert (ROOT / "middleware" / name).is_file(), f"Missing middleware/{name}"
-
     # The old address only redirects, so its page assets no longer ship.
     for name in ("field-intelligence.html", "field-intelligence.js"):
         assert name not in dockerfile and name not in dockerignore and name not in packager_text
 
-    assert '"middleware/games.example.json"' in packager_text
-    assert (ROOT / "middleware" / "games.example.json").is_file()
+    assert "middleware/games.example.json" in _load_packager(ROOT / "scripts" / "package_release.py").VPS_FILES
+    assert (MIDDLEWARE / "games.example.json").is_file()
     # Ensure games.example.json is valid JSON.
-    example = json.loads((ROOT / "middleware" / "games.example.json").read_text(encoding="utf-8"))
+    example = json.loads((MIDDLEWARE / "games.example.json").read_text(encoding="utf-8"))
     assert isinstance(example.get("games"), list) and len(example["games"]) == 2
+
+
+# A small complete tree for the cases below: an optional import inside a module server.py
+# imports, a function-level import, a fragment, a script, a map image with its notice, a
+# builder stage, and a module nothing imports (it must not be required).
+_SHIPPED = ("server.py", "auth.py", "extra.py", "director.py", "terrain_maps.py", "dashboard.html",
+            "panel.html", "panel.js", "dashboard.js", "map.png", "map.NOTICE.md")
+
+
+def _packaging_tree(root: Path) -> Path:
+    files = {
+        "middleware/server.py": (
+            "import json\nimport auth\nfrom terrain_maps import TERRAINS\n\n\n"
+            "def _late():\n    from director import plan\n    return plan\n\n\n"
+            '_DASHBOARD_FRAGMENTS = (("<!-- PANEL -->", "panel.html"),)\n'
+            '_DASHBOARD_SCRIPTS = ("panel.js", "dashboard.js")\n'
+        ),
+        "middleware/auth.py": "try:\n    import extra\nexcept ImportError:\n    extra = None\n",
+        "middleware/extra.py": "",
+        "middleware/director.py": "plan = None\n",
+        "middleware/terrain_maps.py": "TERRAINS = {}\n",
+        "middleware/unused_tool.py": "import server\n",
+        "middleware/requirements.txt": "",
+        "middleware/Dockerfile": (
+            "FROM python AS builder\nWORKDIR /build\nCOPY requirements.txt .\n"
+            "FROM python\nCOPY --from=builder /install /usr/local\nWORKDIR /app\n"
+            "# Shipped files.\n"
+            "COPY --chmod=0444 server.py auth.py extra.py director.py terrain_maps.py \\\n"
+            "     dashboard.html panel.html panel.js dashboard.js map.png map.NOTICE.md ./\n"
+            'CMD ["hypercorn", "server:app"]\n'
+        ),
+        "middleware/.dockerignore": "# Deny all.\n**\n!requirements.txt\n" + "".join(f"!{name}\n" for name in _SHIPPED),
+        "scripts/package_release.py": (
+            'ADDON_PREFIXES = ("scripts/game/",)\nADDON_SUFFIXES = (".pak",)\n'
+            'ADDON_BUILD_FILES = {"middleware/docker-compose.yml"}\nVPS_FILES = (\n'
+            + "".join(f'    "{path}",\n' for path in (*BUILD_INPUTS, "middleware/requirements.txt",
+                                                       *(f"middleware/{name}" for name in _SHIPPED)))
+            + ")\n"
+        ),
+        "compose.yml": "services: {}\n",
+    }
+    files.update({f"middleware/{name}": "x\n" for name in _SHIPPED if not name.endswith(".py")})
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    return root
+
+
+def _edit_tree(root: Path, edits) -> None:
+    """Apply (path, old, new) edits: old None writes new as the whole file, new None deletes it."""
+    for path, old, new in edits:
+        target = root / path
+        if new is None:
+            target.unlink()
+        elif old is None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new, encoding="utf-8")
+        else:
+            text = target.read_text(encoding="utf-8")
+            assert text.count(old) == 1, (path, old)
+            target.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_packaging_check_passes_a_complete_tree_and_requires_only_loaded_files(tmp_path):
+    root = _packaging_tree(tmp_path)
+    assert _packaging_problems(root, {"map.png"}) == []
+    modules, problems = _runtime_modules(root / "middleware")
+    assert modules == {"server.py", "auth.py", "extra.py", "director.py", "terrain_maps.py"} and problems == []
+
+
+_SHIPPED_COPY = " ".join(_SHIPPED)
+_PACKAGING_GAPS = {
+    "optional import not copied": (
+        [("middleware/Dockerfile", " extra.py ", " ")], set(),
+        ["extra.py: missing from the middleware/Dockerfile COPY lines"]),
+    "function-level import not admitted": (
+        [("middleware/.dockerignore", "!director.py\n", "")], set(),
+        ["director.py: missing from middleware/.dockerignore (!director.py)"]),
+    "fragment not bundled": (
+        [("scripts/package_release.py", '    "middleware/panel.html",\n', "")], set(),
+        ["panel.html: missing from VPS_FILES in scripts/package_release.py (middleware/panel.html)"]),
+    "builder input not bundled": (
+        [("scripts/package_release.py", '    "middleware/requirements.txt",\n', "")], set(),
+        ["requirements.txt: missing from VPS_FILES in scripts/package_release.py (middleware/requirements.txt)"]),
+    "new script registered nowhere": (
+        [("middleware/server.py", '("panel.js", ', '("panel.js", "late.js", '),
+         ("middleware/late.js", None, "x\n")], set(),
+        ["late.js: missing from the middleware/Dockerfile COPY lines",
+         "late.js: missing from middleware/.dockerignore (!late.js)",
+         "late.js: missing from VPS_FILES in scripts/package_release.py (middleware/late.js)"]),
+    "new module imported optionally, registered nowhere": (
+        [("middleware/director.py", "plan = None\n", "try:\n    import opening\nexcept ImportError:\n    pass\nplan = None\n"),
+         ("middleware/opening.py", None, "")], set(),
+        ["opening.py: missing from the middleware/Dockerfile COPY lines",
+         "opening.py: missing from middleware/.dockerignore (!opening.py)",
+         "opening.py: missing from VPS_FILES in scripts/package_release.py (middleware/opening.py)"]),
+    "stray notice registered nowhere": (
+        [("middleware/other.NOTICE.md", None, "x\n")], set(),
+        ["other.NOTICE.md: missing from the middleware/Dockerfile COPY lines",
+         "other.NOTICE.md: missing from middleware/.dockerignore (!other.NOTICE.md)",
+         "other.NOTICE.md: missing from VPS_FILES in scripts/package_release.py (middleware/other.NOTICE.md)"]),
+    "notice deleted": (
+        [("middleware/map.NOTICE.md", None, None)], set(),
+        ["map.png: missing its co-located middleware/map.NOTICE.md",
+         "middleware/map.NOTICE.md: listed in VPS_FILES but missing from the repository"]),
+    "atlas data registered without its notice": (
+        [("middleware/atlas.json", None, "{}\n"),
+         ("middleware/Dockerfile", " map.NOTICE.md ./", " map.NOTICE.md atlas.json ./"),
+         ("middleware/.dockerignore", "!map.NOTICE.md\n", "!map.NOTICE.md\n!atlas.json\n"),
+         ("scripts/package_release.py", '    "middleware/map.png",\n', '    "middleware/map.png",\n    "middleware/atlas.json",\n')],
+        {"atlas.json"},
+        ["atlas.json: missing its co-located middleware/atlas.NOTICE.md"]),
+    "atlas data registered nowhere": (
+        [("middleware/atlas.json", None, "{}\n"), ("middleware/atlas.NOTICE.md", None, "x\n")], {"atlas.json"},
+        [f"{name}: missing from {where}" for name in ("atlas.NOTICE.md", "atlas.json") for where in (
+            "the middleware/Dockerfile COPY lines", f"middleware/.dockerignore (!{name})",
+            f"VPS_FILES in scripts/package_release.py (middleware/{name})")]),
+    "exact exclusion after the allow lines": (
+        [("middleware/.dockerignore", "!map.NOTICE.md\n", "!map.NOTICE.md\npanel.js\n")], set(),
+        ["panel.js: missing from middleware/.dockerignore (!panel.js)"]),
+    "wildcard exclusion after the allow lines": (
+        [("middleware/.dockerignore", "!map.NOTICE.md\n", "!map.NOTICE.md\n*.js\n")], set(),
+        ["*.js: only exact names may follow ** in middleware/.dockerignore"]),
+    "wildcard admission": (
+        [("middleware/.dockerignore", "!panel.js\n", "!panel.*\n")], set(),
+        ["!panel.*: only exact names may follow ** in middleware/.dockerignore",
+         "panel.js: missing from middleware/.dockerignore (!panel.js)"]),
+    "ignore file not deny-all": (
+        [("middleware/.dockerignore", "**\n", "")], set(),
+        ["middleware/.dockerignore: must start with ** (exclude everything)"]),
+    "ADD instruction": (
+        [("middleware/Dockerfile", "CMD [", "ADD extra.cfg ./\nCMD [")], set(),
+        ["ADD extra.cfg ./: use COPY in middleware/Dockerfile so packaging can be checked"]),
+    "copied outside the working directory": (
+        [("middleware/Dockerfile", " map.NOTICE.md ./", " map.NOTICE.md /srv/")], set(),
+        ["COPY to /srv/: lands in /srv, not /app where server.py runs"]),
+    "copied before the working directory is set": (
+        [("middleware/Dockerfile", "WORKDIR /app\n# Shipped files.\n", "# Shipped files.\n"),
+         ("middleware/Dockerfile", "CMD [", "WORKDIR /app\nCMD [")], set(),
+        ["COPY to ./: lands in no WORKDIR, not /app where server.py runs"]),
+    "copy without the read-only mode": (
+        [("middleware/Dockerfile", "COPY --chmod=0444 server.py", "COPY server.py")], set(),
+        [f"COPY {_SHIPPED_COPY}: missing --chmod=0444 in middleware/Dockerfile"]),
+    "name copied twice": (
+        [("middleware/Dockerfile", " extra.py ", " extra.py extra.py ")], set(),
+        ["extra.py: listed twice in the middleware/Dockerfile COPY lines"]),
+    "module loaded by name": (
+        [("middleware/auth.py", "try:", "import importlib\nhidden = importlib.import_module('hidden')\ntry:")], set(),
+        ["auth.py: loads a module by name with import_module(); import it statically so packaging can follow it"]),
+    "package directory imported": (
+        [("middleware/server.py", "import json\n", "import json\nimport panels\n"),
+         ("middleware/panels/__init__.py", None, "")], set(),
+        ["panels/: a package imported by server.py; packaging follows single-file modules only"]),
+    "build input not bundled": (
+        [("scripts/package_release.py", '    "middleware/.dockerignore",\n', "")], set(),
+        ["middleware/.dockerignore: missing from VPS_FILES in scripts/package_release.py (the hosted build reads it)"]),
+    "addon build asset bundled": (
+        [("middleware/terrain.pak", None, "x\n"),
+         ("scripts/package_release.py", '    "middleware/map.png",\n', '    "middleware/map.png",\n    "middleware/terrain.pak",\n')],
+        set(),
+        ["middleware/terrain.pak: the release packager refuses addon sources and build assets"]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_PACKAGING_GAPS))
+def test_packaging_check_names_each_gap(tmp_path, case):
+    edits, data, expected = _PACKAGING_GAPS[case]
+    root = _packaging_tree(tmp_path)
+    _edit_tree(root, edits)
+    assert sorted(_packaging_problems(root, {"map.png", *data})) == sorted(expected)
+
+
+@pytest.mark.parametrize("old, new, message", [
+    ('_DASHBOARD_SCRIPTS = ("panel.js", "dashboard.js")\n',
+     '_DASHBOARD_SCRIPTS = ("panel.js", "dashboard.js")\n_DASHBOARD_SCRIPTS += ("late.js",)\n',
+     "must bind _DASHBOARD_SCRIPTS exactly once"),
+    ('_DASHBOARD_FRAGMENTS = (', '_DASHBOARD_FRAGMENTS = tuple(', "_DASHBOARD_FRAGMENTS in server.py must stay a literal"),
+    ('_DASHBOARD_SCRIPTS = ("panel.js", "dashboard.js")\n', "", "must bind _DASHBOARD_SCRIPTS exactly once"),
+])
+def test_packaging_check_refuses_dashboard_tuples_it_cannot_read(tmp_path, old, new, message):
+    root = _packaging_tree(tmp_path)
+    _edit_tree(root, [("middleware/server.py", old, new)])
+    with pytest.raises(AssertionError, match=message):
+        _packaging_problems(root, {"map.png"})
+
+
+def test_atlas_file_names_must_be_a_tuple_of_bare_names():
+    assert _atlas_files(("everon-atlas.json", "everon-atlas.NOTICE.md")) == {"everon-atlas.json", "everon-atlas.NOTICE.md"}
+    for value in ((), ["everon-atlas.json"], ("data/everon-atlas.json",), ("*.json",), (None,)):
+        with pytest.raises(AssertionError, match="ATLAS_FILES"):
+            _atlas_files(value)

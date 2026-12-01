@@ -1,0 +1,85 @@
+<section class="panel stack opening-pane" aria-labelledby="opening-heading">
+  <div class="bar"><h2 id="opening-heading">Readiness</h2><span id="opening-pill" class="pill opening-pill" data-state="waiting">Waiting</span></div>
+  <p id="opening-target" class="meta"></p>
+  <p id="opening-context" class="meta">Waiting for the Readiness view.</p>
+  <p id="opening-runtime" class="meta tabular opening-runtime" hidden></p>
+  <p id="opening-policy" class="meta tabular opening-runtime" hidden></p>
+  <form id="opening-mode-form" class="stack opening-controls">
+    <label for="opening-mode">Opening mode</label>
+    <select id="opening-mode" aria-describedby="opening-mode-help opening-mode-source" disabled>
+      <option value="off">Off</option>
+      <option value="observe">Observe</option>
+      <option value="maintain">Maintain</option>
+      <option value="full">Full</option>
+    </select>
+    <p id="opening-mode-help" class="meta"></p>
+    <p id="opening-mode-source" class="meta"></p>
+    <div class="actions">
+      <button type="submit" id="opening-set-mode" class="primary" disabled>Save mode</button>
+      <button type="button" id="opening-replan" disabled>Re-plan</button>
+      <button type="button" id="opening-stand-down" class="danger-btn" disabled>Stand down</button>
+    </div>
+  </form>
+  <p id="opening-replan-note" class="meta"></p>
+  <p class="meta">The pill shows what the game echoes, not what was asked. A mode or re-plan request needs the current revision; a stale one is refused.</p>
+  <p id="opening-operation" class="meta opening-operation" hidden></p>
+  <p id="opening-status" class="status" role="status"></p>
+</section>
+<section id="opening-checks-panel" class="panel stack opening-pane" aria-labelledby="opening-checks-heading" hidden>
+  <div class="bar"><h2 id="opening-checks-heading">Checks</h2><span id="opening-profile-state" class="badge opening-profile-state">—</span></div>
+  <p id="opening-checks-note" class="meta"></p>
+  <p id="opening-checks-empty" class="meta" hidden>No readiness checks reported.</p>
+  <ul id="opening-checks" class="scroll-list opening-checks"></ul>
+</section>
+<section id="opening-plan-panel" class="panel stack opening-pane" aria-labelledby="opening-plan-heading" hidden>
+  <h2 id="opening-plan-heading">Opening</h2>
+  <dl id="opening-plan-facts" class="kv"></dl>
+  <p id="opening-why" class="meta" hidden></p>
+  <p id="opening-underserved" class="banner opening-notice" hidden></p>
+  <p class="meta">Planned does not mean spawned. A post is counted only after the game reports it.</p>
+  <p id="opening-posts-empty" class="meta" hidden>No posts reported.</p>
+  <p id="opening-posts-paged" class="meta" hidden></p>
+  <ul id="opening-posts" class="scroll-list event-cards opening-posts" aria-labelledby="opening-plan-heading"></ul>
+  <p id="opening-tombstones" class="meta"></p>
+  <p class="meta">A post players cleared is never restored in its episode. There is no restore action.</p>
+</section>
+<section id="opening-budget-panel" class="panel stack opening-pane" aria-labelledby="opening-budget-heading" hidden>
+  <h2 id="opening-budget-heading">AI budget</h2>
+  <p id="opening-budget-note" class="meta"></p>
+  <dl id="opening-budget" class="director-facts tabular opening-budget"></dl>
+</section>
+<section id="opening-learning-panel" class="panel stack opening-pane" aria-labelledby="opening-learning-heading" hidden>
+  <h2 id="opening-learning-heading">What has been learned</h2>
+  <p id="opening-learning-note" class="meta"></p>
+  <dl id="opening-learning-facts" class="kv"></dl>
+  <div id="opening-learning-draws" class="stack"></div>
+  <h3 id="opening-learning-sites-heading">Sites and road sections</h3>
+  <ul id="opening-learning-sites" class="scroll-list opening-learning-list" aria-labelledby="opening-learning-sites-heading"></ul>
+  <h3 id="opening-learning-reliability-heading">Reliability and quarantine</h3>
+  <ul id="opening-learning-reliability" class="scroll-list opening-learning-list" aria-labelledby="opening-learning-reliability-heading"></ul>
+  <ul id="opening-learning-controls" class="scroll-list opening-learning-list" aria-label="Banned and pinned sites" hidden></ul>
+  <h3 id="opening-learning-episodes-heading">Recent episodes</h3>
+  <ul id="opening-learning-episodes" class="scroll-list opening-learning-list" aria-labelledby="opening-learning-episodes-heading"></ul>
+  <p id="opening-learning-solo" class="meta"></p>
+  <form id="opening-theme-form" class="stack opening-controls">
+    <label for="opening-theme">Force a theme for the next episode</label>
+    <select id="opening-theme" disabled><option value="">No themes for this draw</option></select>
+    <div class="actions">
+      <button type="submit" id="opening-force-theme" disabled>Force theme</button>
+      <button type="button" id="opening-freeze" disabled>Freeze learning</button>
+      <button type="button" id="opening-export" disabled>Export</button>
+    </div>
+  </form>
+  <form id="opening-reset-form" class="stack opening-controls">
+    <label id="opening-reset-label" for="opening-reset-confirm">Reset learning needs a known terrain and scenario.</label>
+    <input id="opening-reset-confirm" type="text" autocomplete="off" spellcheck="false" maxlength="40">
+    <div class="actions"><button type="submit" id="opening-reset" class="danger-btn" disabled>Reset learning</button></div>
+    <p class="meta">Reset learning erases only what was learned for this terrain and scenario. Reset session data does not touch it.</p>
+  </form>
+  <p id="opening-learning-status" class="status" role="status"></p>
+</section>
+<section id="opening-log-panel" class="panel stack opening-pane" aria-labelledby="opening-log-heading" hidden>
+  <h2 id="opening-log-heading">Decision log</h2>
+  <p id="opening-log-empty" class="meta" hidden>No decisions recorded for this game.</p>
+  <ul id="opening-log" class="scroll-list event-cards" aria-labelledby="opening-log-heading"></ul>
+</section>

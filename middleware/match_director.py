@@ -2,10 +2,13 @@
 
 import asyncio
 import hashlib
+import logging
 import math
+import os
 import re
 import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -39,6 +42,77 @@ _PROPOSAL_TTL = 70
 _ZONE_CLEARANCE = 240
 _MAX_CONTENT = 2
 _MAX_TOTAL_CONTENT = 4
+# Draw-aware sectors and census pads (DESIGN.md 2.7). Both are optional inputs: without them
+# the Director plans with SECTORS and the reported anchors exactly as before.
+DRAW_SECTORS_ENV = "GODMODE_DIRECTOR_DRAW_SECTORS"
+_SECTOR_ID = re.compile(r"[a-z0-9_-]{1,24}")  # dynamic_world.DirectorNode.sector_id
+_DRAW_ID = re.compile(r"[A-Za-z0-9_]{1,16}")
+_SECTOR_MARGIN = 30          # sector points stay this far inside the terrain extent
+_SECTOR_SPACING = 100        # the two anchors of a set are at least this far apart
+_HQ_RING = 300               # census HQ ring (validator check 5)
+_PAD_MARGIN = 5              # a node keeps its radius plus this margin outside every pad
+_MAX_PADS = 512
+_HQ_CAPABLE = 4096           # census base flag (WIRE_CONTRACT.md 5.3)
+_PAD_ZONES = frozenset({"no_vehicle", "keep_clear", "minefield"})
+
+log = logging.getLogger("gm.match_director")
+
+Pad = tuple[float, float, float]
+
+
+def draw_sectors_setting(value: str | None) -> bool:
+    """Parse ``GODMODE_DIRECTOR_DRAW_SECTORS``: ``off`` (the default) or ``on``."""
+    text = (value or "off").strip().lower()
+    if text not in ("off", "on"):
+        raise ValueError(f"{DRAW_SECTORS_ENV} must be off or on")
+    return text == "on"
+
+
+def _pad(x, z, r) -> Pad | None:
+    values = (x, z, r)
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+        return None
+    if abs(x) > 100_000 or abs(z) > 100_000 or not 0 <= r <= 5000:
+        return None
+    return float(x), float(z), float(r)
+
+
+def _clean_pads(pads: Iterable | None) -> tuple[Pad, ...]:
+    """Keep-out circles as (x, z, r): tuples or objects with x, z and r. Malformed entries are skipped."""
+    out = []
+    for entry in pads or ():
+        if len(out) >= _MAX_PADS:
+            break
+        if isinstance(entry, (tuple, list)):
+            pad = _pad(*entry) if len(entry) == 3 else None
+        else:
+            pad = _pad(getattr(entry, "x", None), getattr(entry, "z", None), getattr(entry, "r", None))
+        if pad:
+            out.append(pad)
+    return tuple(out)
+
+
+def census_pads(bases: Iterable = (), zones: Iterable = ()) -> tuple[Pad, ...]:
+    """Keep-out circles for Director node positions from the census and the policy zones.
+
+    ``bases`` are census base rows (objects with x, z, r and flags, such as
+    ``opening_census.Verdict``): each gives its base radius, and an HQ-capable base (flag 4096)
+    also gives a 300 m HQ ring. ``zones`` are policy circles (objects with kind, x, z and r, such
+    as ``opening_wire.Zone``); minefields (``no_vehicle``) and ``keep_clear`` circles are kept.
+    Pass the result to ``MatchDirector.plan(pads=...)``.
+    """
+    rows = []
+    for base in bases or ():
+        x, z, r = getattr(base, "x", None), getattr(base, "z", None), getattr(base, "r", None)
+        rows.append((x, z, r))
+        flags = getattr(base, "flags", 0)
+        if isinstance(flags, int) and not isinstance(flags, bool) and flags & _HQ_CAPABLE:
+            rows.append((x, z, _HQ_RING))
+    for zone in zones or ():
+        if getattr(zone, "kind", None) in _PAD_ZONES:
+            rows.append((getattr(zone, "x", None), getattr(zone, "z", None), getattr(zone, "r", None)))
+    return _clean_pads(rows)
+
 
 class _Wire(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
@@ -147,6 +221,54 @@ SECTORS: dict[str, tuple[Sector, Sector]] = {
 }
 
 
+SectorProvider = Callable[[str, str], "list[Sector] | None"]
+
+
+def _xz(value) -> Point | None:
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return None
+    x, z = value
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (x, z)):
+        return None
+    return float(x), float(z)
+
+
+def _checked_sectors(terrain: str, offered) -> tuple[Sector, ...] | None:
+    """A provider's sectors as Director sectors, or None when any rule fails.
+
+    Exactly two sectors with distinct lower-case ids that fit ``DirectorNode.sector_id`` and differ
+    from the default ids; centers and anchors inside the terrain extent; anchors at least 100 m
+    apart; each landmark exactly one of the terrain's guidance places, which the game's guidance
+    handler allowlists independently.
+    """
+    if not isinstance(offered, (list, tuple)) or len(offered) != 2:
+        return None
+    min_x, min_z, max_x, max_z = TERRAINS[terrain].extent
+    landmarks = {(x, z) for _name, x, z in TERRAINS[terrain].places}
+    defaults = {sector.id for sector in SECTORS[terrain]}
+    out = []
+    for row in offered:
+        ident, label = getattr(row, "id", None), getattr(row, "label", None)
+        center, anchor = _xz(getattr(row, "center", None)), _xz(getattr(row, "anchor", None))
+        landmark = _xz(getattr(row, "landmark", None))
+        if not isinstance(ident, str) or not isinstance(label, str) or None in (center, anchor, landmark):
+            return None
+        ident = ident.lower()
+        label = " ".join(label.split())[:64]
+        if not _SECTOR_ID.fullmatch(ident) or ident in defaults or not label or not label.isprintable():
+            return None
+        if not all(min_x + _SECTOR_MARGIN <= x <= max_x - _SECTOR_MARGIN
+                   and min_z + _SECTOR_MARGIN <= z <= max_z - _SECTOR_MARGIN for x, z in (center, anchor)):
+            return None
+        if landmark not in landmarks:
+            return None
+        out.append(Sector(ident, label, center, anchor, landmark))
+    first, second = out
+    if first.id == second.id or _d2(first.anchor, second.anchor) < _SECTOR_SPACING ** 2:
+        return None
+    return tuple(out)
+
+
 def _digest(*parts) -> str:
     return hashlib.blake2s(repr(parts).encode(), digest_size=16).hexdigest()
 
@@ -221,14 +343,30 @@ class _Directive:
 class MatchDirector:
     """Single-worker state. No game/report method awaits provider work."""
 
-    def __init__(self, clock=time.monotonic, *, model_deadline_s=MODEL_DEADLINE_S):
+    def __init__(self, clock=time.monotonic, *, model_deadline_s=MODEL_DEADLINE_S, draw_sectors: bool | None = None):
         if not 1 <= model_deadline_s <= 15:
             raise ValueError("Director model deadline must be within 1 to 15 seconds")
         self._model_deadline_s = model_deadline_s
         self._clock = clock
         self.mode: Mode = "off"
         self.model_task: asyncio.Task | None = None
+        # GODMODE_DIRECTOR_DRAW_SECTORS: the sector provider is consulted only when this is on.
+        self.draw_sectors = (draw_sectors_setting(os.getenv(DRAW_SECTORS_ENV)) if draw_sectors is None
+                             else bool(draw_sectors))
+        self._sector_provider: SectorProvider | None = None
         self.reset()
+
+    def set_sector_provider(self, provider: SectorProvider | None) -> None:
+        """Install the draw-aware sector source, called as ``provider(terrain_id, draw)``.
+
+        It is used only while ``draw_sectors`` is on and ``plan`` was given a draw, and only for a
+        match with no Director content under another sector set. A result that is not exactly two
+        valid sectors, or an exception, leaves ``SECTORS`` in force. The set chosen for a match is
+        kept for the rest of that match.
+        """
+        if provider is not None and not callable(provider):
+            raise TypeError("The sector provider must be callable or None")
+        self._sector_provider = provider
 
     def reset(self):
         self._new_match()
@@ -272,6 +410,15 @@ class MatchDirector:
         self._objectives: list[dict] = []
         self._pressure_until: dict[str, float] = {}
         self._ease_pressure = False
+        # Map inputs of this match: the sector set once chosen, the reported draw and the
+        # census pads of the latest plan pass, and the start of a continuous hold deferral.
+        self._sector_lock: tuple[Sector, ...] | None = None
+        self._sector_terrain: str | None = None
+        self._provider_warned = False
+        self._draw: str | None = None
+        self._pads: tuple[Pad, ...] = ()
+        self._hold_deferred_at: float | None = None
+        self._hold_deferred_seen: float | None = None
 
     def _invalidate_frame(self, reason: str):
         frame = getattr(self, "_frame", None)
@@ -287,6 +434,51 @@ class MatchDirector:
     @property
     def writing(self):
         return self.mode in _MODE_WRITES and self._recent() is not None
+
+    def hold_deferred_since(self) -> float | None:
+        """The clock time since which every plan pass deferred a hold for ``hold_capacity_in_use``.
+
+        Read-only and not part of ``view()``. None when the Director is not live, not in Assist or
+        Auto (it could not take the slot it waits for), or did not defer on its latest planning pass.
+        """
+        seen = self._hold_deferred_seen
+        if not self.writing or seen is None or self._clock() - seen >= LIVE_SECONDS:
+            return None
+        return self._hold_deferred_at
+
+    def _sectors(self, terrain: str) -> tuple[Sector, ...]:
+        if self._sector_lock is not None and self._sector_terrain == terrain:
+            return self._sector_lock
+        return SECTORS[terrain]
+
+    def _draw_candidate(self, terrain: str) -> tuple[Sector, ...] | None:
+        if not (self.draw_sectors and self._sector_provider and self._draw):
+            return None
+        try:
+            return _checked_sectors(terrain, self._sector_provider(terrain, self._draw))
+        except Exception:  # A provider defect must not stop the match; SECTORS stay in force.
+            if not self._provider_warned:
+                self._provider_warned = True
+                log.warning("Director sector provider failed for %s draw %s; default sectors kept",
+                            terrain, self._draw, exc_info=True)
+            return None
+
+    def _resolve_sectors(self, terrain: str, nodes: dict) -> None:
+        """Choose the match's sector set once. Director nodes persist by sector id, so a set is
+        adopted only when every sector id already used in this match belongs to it."""
+        if self._sector_lock is not None and self._sector_terrain == terrain:
+            return
+        used = {entry.sector_id for entry in nodes.values()} | set(self._visits) | set(self._return.values())
+        used.update(d.sector_id for d in self._owned.values())
+        if self._pending:
+            used.add(self._pending.sector_id)
+        used.discard("")
+        candidate = self._draw_candidate(terrain)
+        if candidate and used <= {sector.id for sector in candidate}:
+            self._sector_lock, self._sector_terrain = candidate, terrain
+            self._invalidate_frame("sectors_changed")
+        elif used and used <= {sector.id for sector in SECTORS[terrain]}:
+            self._sector_lock, self._sector_terrain = SECTORS[terrain], terrain
 
     def _recent(self) -> DirectorRuntime | None:
         return self._runtime if self._available and self._clock() - self._seen_at < LIVE_SECONDS else None
@@ -319,6 +511,7 @@ class MatchDirector:
         if not self.can_observe(world, runtime, state["mission_id"], mission_time):
             self._available = False
             self._invalidate_frame("runtime_unavailable")
+            self._hold_deferred_at = self._hold_deferred_seen = None
             return False
         self._scope = (world.session_id, world.terrain_id, state["mission_id"])
         self._runtime, self._available = runtime, True
@@ -477,6 +670,7 @@ class MatchDirector:
                     self._operators.clear()
                 self.mode = data.mode
                 self._wait_until, self._last_wait = 0.0, None
+                self._hold_deferred_at = self._hold_deferred_seen = None
             return {"status": "applied", "mode": self.mode}
         runtime = self._recent()
         if not runtime or runtime.session_id != data.session_id:
@@ -518,6 +712,8 @@ class MatchDirector:
             pos = _point(sample, world)
             if pos and sample["terrain_type"].lower() in {"water", "sea", "ocean", "no_spawn", "protected"}:
                 pads.append((pos, max(55, node.radius_m)))
+        # Census HQ rings, base radii and minefields, when the latest plan pass supplied them.
+        pads.extend(((x, z), r + node.radius_m + _PAD_MARGIN) for x, z, r in self._pads)
         return all(_d2(point, pos) >= radius ** 2 for point in _positions(node) for pos, radius in pads)
 
     def _build(self, sector: Sector, other: Sector, kind: str, faction: str) -> NodeFields:
@@ -595,7 +791,7 @@ class MatchDirector:
                   if unit.get("is_engaging")]
         points.extend(_point({"position": row["position"]}, world) for row in intel.get("threat_assessment", ())
                       if not row["stale"] and row["threat_score"] >= .6)
-        for sector in SECTORS[world.terrain_id]:
+        for sector in self._sectors(world.terrain_id):
             if any(point is not None and _d2(point, sector.anchor) <= 375 ** 2 for point in points):
                 self._pressure_until[sector.id] = now + 30
         difficulty = intel.get("adaptive_difficulty", {})
@@ -614,7 +810,7 @@ class MatchDirector:
         return min(sectors, key=lambda sector: (_d2(point, sector.anchor), sector.id)).id
 
     def _regions(self, world):
-        sectors = SECTORS[world.terrain_id]
+        sectors = self._sectors(world.terrain_id)
         regions = {sector.id: [] for sector in sectors}
         reach = 1500 if world.terrain_id == "everon" else 1100
         for player in self._players.values():
@@ -625,7 +821,7 @@ class MatchDirector:
         return regions, reach
 
     def _options(self, world, runtime, state, nodes, operator, unknown, unknown_active, now):
-        sectors = SECTORS[world.terrain_id]
+        sectors = self._sectors(world.terrain_id)
         regions, reach = self._regions(world)
         population = min(state["player_count"], len(self._players))
         capacity = 2 if population >= 6 else 1
@@ -655,9 +851,6 @@ class MatchDirector:
             if kind == "hold_zone":
                 if self._ready_at(sector.id) > now or not regions[sector.id]:
                     continue
-                if not hold_available:
-                    hold_deferred = True
-                    continue
                 faction = min(_FACTIONS, key=lambda f: (-sum(p["faction"] == f for p in regions[sector.id]), f))
             else:
                 faction = old.node.faction
@@ -665,6 +858,11 @@ class MatchDirector:
                            <= reach ** 2 for p in self._players.values()):
                     continue
             node = self._build(sector, other, kind, faction)
+            if kind == "hold_zone" and not hold_available:
+                # Yielding the starter cannot help if permanent pads or non-hold content block this site.
+                remaining = [other for other in occupied if other.kind != "hold_zone"]
+                hold_deferred = hold_deferred or self._safe(node, state, world, remaining)
+                continue
             if self._safe(node, state, world, occupied):
                 offers.append(_Offer(sector, node, ident))
         # Follow-ups are a rules consequence, not a model's decision to unlock.
@@ -756,10 +954,20 @@ class MatchDirector:
         return True
 
     def plan(self, world: DynamicWorldReport, runtime: DirectorRuntime, state: dict, outbox: DynamicWorld,
-             pick_model=None, *, intel: dict | None = None) -> set[str]:
-        """Plan and validate private content, returning only the allowed outbox IDs."""
+             pick_model=None, *, intel: dict | None = None, draw: str | None = None,
+             pads: Iterable | None = None) -> set[str]:
+        """Plan and validate private content, returning only the allowed outbox IDs.
+
+        ``draw`` is the draw Core reported for this match (``core_runtime`` facts); with draw
+        sectors on and a provider installed it selects the match's sectors. ``pads`` are census
+        keep-out circles (``census_pads``) for this report; they pad ``_safe`` until the next pass.
+        Both default to the behaviour without census data.
+        """
         now = self._clock()
         nodes = outbox.director_nodes(world)
+        self._draw = draw if isinstance(draw, str) and _DRAW_ID.fullmatch(draw) else None
+        self._pads = _clean_pads(pads)
+        self._resolve_sectors(world.terrain_id, nodes)
         self._sync_content(nodes, now)
         self._sync_public_objectives(world, nodes)
         self._update_pressure(world, state, intel or {}, now)
@@ -769,8 +977,10 @@ class MatchDirector:
                         for entry in nodes.values() if self._running(entry)}
         if self.mode == "off":
             self._regions(world)
+        deferring = False
         if self.mode != "off" and now >= self._wait_until:
             offers, wait_reason = self._options(world, runtime, state, nodes, operator, unknown, unknown_active, now)
+            deferring = wait_reason == "hold_capacity_in_use" and self.writing
             signature = (world.revision, runtime.revision, state["player_count"], tuple(sorted(runtime.capabilities)),
                          tuple((o.sector.id, o.kind, o.node.faction, o.previous) for o in offers),
                          wait_reason if not offers else "")
@@ -810,6 +1020,13 @@ class MatchDirector:
                         self._note(offer.label, "awaiting_game_receipt", source, "queued", offer.sector.id)
                     frame.approved = None
                     self._invalidate_frame("decision_resolved")
+        # Continuous deferral only: any pass that did not defer, or did not plan, ends it.
+        if not deferring:
+            self._hold_deferred_at = self._hold_deferred_seen = None
+        else:
+            if self._hold_deferred_seen is None or now - self._hold_deferred_seen >= LIVE_SECONDS:
+                self._hold_deferred_at = now
+            self._hold_deferred_seen = now
         if not self.writing:
             return set()
         nodes = outbox.director_nodes(world)
@@ -853,7 +1070,8 @@ class MatchDirector:
             if pid in self._guided:
                 continue
             player = self._players[pid]
-            targets = [(ident, entry) for ident, entry in public_nodes.items() if entry.node.faction == player["faction"]]
+            targets = [(ident, entry) for ident, entry in public_nodes.items()
+                       if entry.node.faction == player["faction"] and entry.sector_id in sectors]
             if not targets:
                 continue
             _, entry = min(targets, key=lambda row: (_d2(player["pos"], sectors[row[1].sector_id].anchor), row[0]))
@@ -888,6 +1106,8 @@ class MatchDirector:
             if entry.node.kind == "hidden_discovery" or entry.sector_id in busy_sectors:
                 continue
             node = entry.node
+            if entry.sector_id not in sectors:
+                continue
             point = sectors[entry.sector_id].anchor
             for gid, group in self._groups.items():
                 if (gid in busy or group["busy"] or not group["pos"] or group["faction"] not in _FACTIONS
@@ -905,6 +1125,8 @@ class MatchDirector:
         if not choices and "return_to_reserve" in runtime.capabilities:
             active_sectors = {entry.sector_id for entry in nodes.values()}
             for gid, sector in self._return.items():
+                if sector not in sectors:
+                    continue
                 point = sectors[sector].anchor
                 group = self._groups[gid]
                 if (gid not in busy and not group["busy"] and group["pos"] is not None and sector not in active_sectors
@@ -977,7 +1199,7 @@ class MatchDirector:
                                        "reserve_group", now)
         if self.mode != "auto" or not self._players or not self._performance_ok(runtime):
             return None
-        sectors = {s.id: s for s in SECTORS[runtime.terrain_id]}
+        sectors = {s.id: s for s in self._sectors(runtime.terrain_id)}
         population = state["player_count"]
         if "player_guidance" in runtime.capabilities and now >= self._guide_ready:
             guidance = self._public_guidance(live, sectors, population, now)
@@ -1007,7 +1229,7 @@ class MatchDirector:
                         "phase": self._notice.get(s.id, "cooldown" if self._ready_at(s.id) > now else "ready"),
                         "players": self._counts.get(s.id, 0),
                         "cooldown_s": max(0, math.ceil(self._ready_at(s.id) - now))}
-                       for s in SECTORS[runtime.terrain_id]]
+                       for s in self._sectors(runtime.terrain_id)]
             latest = {a.group_id: a for a in runtime.assignments if a.state != "started"}
             latest.update(self._active_groups(runtime))
             for gid in sorted(self._groups):

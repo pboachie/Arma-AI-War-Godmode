@@ -21,11 +21,11 @@ The relay layout is set at the start of each run. Crew requirements and wave lim
 
 ## Host it
 
-Set `ARMA_SCENARIO_ID='{ECBA418FD712C053}Missions/AI_War_Relay_Rush.conf'` in your private server environment and set `ARMA_MAX_PLAYERS` to the desired slot count, up to 128. Pin these Workshop entries in your private mods file.
+Set `ARMA_SCENARIO_ID='{ECBA418FD712C053}Missions/AI_War_Relay_Rush.conf'` in your private server environment and set `ARMA_MAX_PLAYERS` to the desired slot count, up to 128. The local readiness candidate uses the pins below. Use the last qualified published Core until 1.0.15 is released.
 
 ```json
 [
-  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.11"},
+  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.15"},
   {"modId": "6D046F86C198E7AB", "name": "AI War - Relay Rush", "version": "1.0.0"}
 ]
 ```
@@ -39,3 +39,9 @@ Relay Rush works with the existing game bridge in middleware v3.0.7 or newer. Us
 Start with `LLM_PROVIDER=disabled`. Verify that the dashboard receives a Relay Rush report and that an operator clock command takes effect. Then enable a provider if you want the Game Master to react to the run. Relay Rush reports its current phase, objective progress, and deployed play positions. It accepts weather and time changes and can authorize one additional reserve wave per phase at a nearby active relay. It ignores unrelated commands, including arbitrary spawns and changes to the objectives. The game server owns group placement, player-count scaling, timers, and victory.
 
 Without a game key, or if middleware is unreachable, local rounds and counterwaves continue.
+
+## Check pre-round readiness
+
+With Core 1.0.15 and the paired middleware candidate, the keeper can add a small ambient standby set before a round, only while nobody is connected. Install the approved private keep-clear file on the Relay Rush middleware first. Without it, expect no keeper pickets. Check **Readiness** for the actual game echo. Pickets are not relay defenders, objectives, or wave receipts.
+
+The keeper never seeds, restores, treats, tops up or late-scales Relay Rush while anyone is connected, including players still in the deploy menu. The ledger counts scenario forces but never refuses a wave or removes a picket to make room for one. Relay Rush 1.0.0 still owns its placement, hold and wave cadence, timers, victory and teardown. Its addon is unchanged. Qualify the unchanged round and wave sequence separately from standby placement. [Readiness settings and private files](OPERATIONS.md#configure-opening-readiness)

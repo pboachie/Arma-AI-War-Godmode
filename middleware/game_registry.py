@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -156,6 +157,129 @@ def _clean_text(value: Any, max_len: int = 100) -> str:
         return ""
     cleaned = re.sub(r"\s+", " ", "".join(ch if ch.isprintable() and ch not in "\r\n\t" else " " for ch in value)).strip()
     return cleaned[:max_len]
+
+
+def _side_operation_status(value: Any) -> dict[str, Any] | None:
+    """Why side operations are or are not starting, from a peer's health. Older peers omit it."""
+    if not isinstance(value, dict):
+        return None
+    rules = value.get("rules")
+    return {
+        "state": _clean_text(value.get("state"), 32) or None,
+        "rules": rules if isinstance(rules, bool) else None,
+        "model": _clean_text(value.get("model"), 16) or None,
+        "routes": _parse_int_opt(value.get("routes"), 0, 128),
+        "eligible_routes": _parse_int_opt(value.get("eligible_routes"), 0, 128),
+    }
+
+
+# Fleet status objects from a peer's /api/health (opening wire contract, section 12): flat
+# scalars only, each copied field by field. A missing or malformed object means an older peer
+# (None, shown as a dash); a malformed field is None; unknown keys are dropped, so nothing a
+# newer peer adds (or a player field) reaches the fleet view. A well-formed code this hub does
+# not know is shown as "unknown", never guessed.
+_STATUS_CODE = re.compile(r"[a-z0-9_]{1,40}")
+_STATUS_SITE_ID = re.compile(r"[a-z0-9_]{3,40}")
+_STATUS_CORE_BUILD = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
+_STATUS_INT32_MAX = 2_147_483_647
+_STATUS_COUNT_MAX = 4096  # ledger counts and post counts (contract 2.2 and 3.1)
+_STARTER_OPS_MAX = 4096  # Dynamic World operations in one match
+
+_DIRECTOR_MODES = frozenset({"off", "observe", "assist", "auto"})
+_DIRECTOR_CONNECTIONS = frozenset({"live", "stale", "none"})
+_OPENING_MODES = frozenset({"off", "observe", "maintain", "full"})
+_OPENING_MODE_SOURCES = frozenset({"env", "dashboard"})
+_OPENING_KEEPERS = frozenset({"none", "observe", "maintain", "full", "halt"})
+_OPENING_STATES = frozenset({"ready", "preparing", "degraded", "unsupported", "stale", "off"})
+_OPENING_PHASES = frozenset({"starting", "empty", "cooldown", "staging", "unattended", "live", "ended"})
+_OPENING_ATLAS = frozenset({"ok", "missing"})
+_STARTER_STATES = frozenset({"off", "unsupported", "issued", "active", "refreshing", "done", "exhausted"})
+
+
+def _status_code(value: Any, known: frozenset[str]) -> str | None:
+    """A code: the value when known, "unknown" for any other well-formed code, None otherwise."""
+    if not isinstance(value, str) or not _STATUS_CODE.fullmatch(value):
+        return None
+    return value if value in known else "unknown"
+
+
+def _status_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _status_count(value: Any, hi: int) -> int | None:
+    """A JSON integer in 0..hi. Booleans, strings and floats are not counts."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= hi else None
+
+
+def _status_seconds(value: Any) -> int | None:
+    """Whole seconds in 0..2^31-1 from a JSON number, or -1 ("not yet", the contract's seconds
+    type); anything else is None. Integers are compared as integers: a huge one must not reach
+    math.isfinite, whose OverflowError would fail the whole fleet probe."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value == -1 or 0 <= value <= _STATUS_INT32_MAX else None
+    if not isinstance(value, float) or not math.isfinite(value):
+        return None
+    if value == -1:
+        return -1
+    return int(value) if 0 <= value <= _STATUS_INT32_MAX else None
+
+
+def _status_site(value: Any) -> str | None:
+    """A site id, or the empty string the contract uses for "none yet"."""
+    if not isinstance(value, str):
+        return None
+    return value if value == "" or _STATUS_SITE_ID.fullmatch(value) else None
+
+
+def _director_status(payload: Any) -> dict[str, Any] | None:
+    """The peer's Match Director setting and whether a Director runtime is live (contract 12)."""
+    if not isinstance(payload, dict):
+        return None
+    return {
+        "mode": _status_code(payload.get("mode"), _DIRECTOR_MODES),
+        "live": _status_bool(payload.get("live")),
+        "connection": _status_code(payload.get("connection"), _DIRECTOR_CONNECTIONS),
+    }
+
+
+def _opening_status(payload: Any) -> dict[str, Any] | None:
+    """The peer's opening readiness scalars (contract 12), revision 2 fields included."""
+    if not isinstance(payload, dict):
+        return None
+    build = payload.get("core_build")
+    return {
+        "mode": _status_code(payload.get("mode"), _OPENING_MODES),
+        "mode_source": _status_code(payload.get("mode_source"), _OPENING_MODE_SOURCES),
+        "keeper": _status_code(payload.get("keeper"), _OPENING_KEEPERS),
+        "state": _status_code(payload.get("state"), _OPENING_STATES),
+        "phase": _status_code(payload.get("phase"), _OPENING_PHASES),
+        "posts_ready": _status_count(payload.get("posts_ready"), _STATUS_COUNT_MAX),
+        "posts_planned": _status_count(payload.get("posts_planned"), _STATUS_COUNT_MAX),
+        "posts_bleeding": _status_count(payload.get("posts_bleeding"), _STATUS_COUNT_MAX),
+        "plan_revision": _status_count(payload.get("plan_revision"), _STATUS_INT32_MAX),
+        "draw": _status_site(payload.get("draw")),
+        "ledger_total": _status_count(payload.get("ledger_total"), _STATUS_COUNT_MAX),
+        "ledger_limit": _status_count(payload.get("ledger_limit"), _STATUS_COUNT_MAX),
+        "core_build": build if isinstance(build, str) and _STATUS_CORE_BUILD.fullmatch(build) else None,
+        "atlas": _status_code(payload.get("atlas"), _OPENING_ATLAS),
+    }
+
+
+def _starter_status(payload: Any) -> dict[str, Any] | None:
+    """The peer's Arland starter objective keeper (contract 12)."""
+    if not isinstance(payload, dict):
+        return None
+    return {
+        "state": _status_code(payload.get("state"), _STARTER_STATES),
+        "site": _status_site(payload.get("site")),
+        "age_s": _status_seconds(payload.get("age_s")),
+        "ops_used": _status_count(payload.get("ops_used"), _STARTER_OPS_MAX),
+    }
 
 
 def _parse_int_opt(value: Any, lo: int, hi: int) -> int | None:
@@ -755,6 +879,10 @@ async def probe_game_summary(
         "mission_name": None,
         "objective_summary": None,
         "side_operation": None,
+        "side_operation_status": None,
+        "director_status": None,
+        "opening_status": None,
+        "starter_status": None,
         "llm_provider": None,
         "model": None,
         "planner_busy": None,
@@ -811,6 +939,10 @@ async def probe_game_summary(
         h_data.get("game_master_processing") or (h_data.get("inflight_calls") or 0) > 0
     )
     base["circuit_breaker_open"] = bool(h_data.get("circuit_breaker_open"))
+    base["side_operation_status"] = _side_operation_status(h_data.get("side_operations"))
+    base["director_status"] = _director_status(h_data.get("director"))
+    base["opening_status"] = _opening_status(h_data.get("opening"))
+    base["starter_status"] = _starter_status(h_data.get("starter"))
     base["total_errors"] = h_data.get("total_errors")
     base["total_commands_issued"] = h_data.get("total_commands_issued")
     base["uptime_seconds"] = h_data.get("uptime_seconds")

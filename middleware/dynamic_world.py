@@ -233,6 +233,7 @@ class DynamicWorld:
         self._data: _Saved | None = None
         self._report: DynamicWorldReport | None = None
         self._seen_at = 0.0
+        self._withdrawn: set[str] = set()  # fail closed for this report if a withdrawal cannot be persisted
 
     def _load(self) -> _Saved:
         if self._data is None:
@@ -311,6 +312,10 @@ class DynamicWorld:
         runtime = self._node_state(node_id, draft.terrain_id)
         if runtime:
             return runtime.state in _LIVE_STATES
+        if self._recent() is not None:
+            # A current report lists every live node. A node it omits has finished, and its terminal
+            # row has left the game's 16-row ring; it must not hold a hold slot for the rest of the match.
+            return False
         # Preserve the running definition if telemetry drops after an acceptance.
         delivery = draft.delivery
         return bool(delivery and delivery.session_id == self._load().session_id
@@ -438,7 +443,42 @@ class DynamicWorld:
                                                                   "review_after": review_after})
         self._commit(next_data)
         self._report, self._seen_at = report, self._clock()
+        self._withdrawn.clear()
         return True
+
+    def withdraw_draft_delivery(self, report: DynamicWorldReport, node_id: str) -> None:
+        """Stop sending this draft's unresolved operation without sending a game-side cancel.
+
+        The caller owns the draft. An operation already delivered may still be visible in the game;
+        the report's node rows remain authoritative. Neither another draft nor its receipt is changed.
+        """
+        if not self.is_current_report(report):
+            return
+        data = self._load()
+        draft = data.drafts.get(node_id)
+        if not (draft and draft.terrain_id == report.terrain_id and self._unacked(draft)
+                and draft.delivery.session_id == report.session_id):
+            return
+        self._withdrawn.add(node_id)
+        delivery = draft.delivery.model_copy(update={"state": "stale", "reason": "starter_phase_changed"})
+        draft = draft.model_copy(update={"delivery": delivery})
+        self._commit(data.model_copy(update={"drafts": {**data.drafts, node_id: draft}}))
+
+    @staticmethod
+    def _eligible_draft(report: DynamicWorldReport, draft: _Draft) -> bool:
+        return draft.terrain_id == report.terrain_id and (
+            (draft.delivery is not None and draft.delivery.state == "queued")
+            or (draft.stage is not None and draft.stage.after_session != report.session_id)
+        )
+
+    def operation_pending(self, report: DynamicWorldReport) -> bool:
+        """Whether an earlier operation may be relayed first, including private or staged drafts."""
+        if not self.is_current_report(report) or report.revision >= MAX_REVISION:
+            return True
+        data = self._load()
+        return any(node_id not in self._withdrawn and (self._unacked(draft) or self._eligible_draft(report, draft))
+                   for node_id, draft in data.drafts.items()) or any(
+                       entry.delivery.state in _UNACKED for entry in data.director_nodes.values())
 
     @staticmethod
     def _resolve_delivery(delivery: _Delivery, report: DynamicWorldReport) -> _Delivery:
@@ -518,16 +558,12 @@ class DynamicWorld:
         automatic = dict(data.director_nodes)
         director_nodes = director_nodes or set()
 
-        def eligible(draft: _Draft) -> bool:
-            return draft.terrain_id == report.terrain_id and (
-                (draft.delivery is not None and draft.delivery.state == "queued")
-                or (draft.stage is not None and draft.stage.after_session != report.session_id)
-            )
-
-        sent_manual = next((i for i, d in drafts.items() if d.delivery and d.delivery.state == "sent"), None)
+        sent_manual = next((i for i, d in drafts.items() if i not in self._withdrawn and d.delivery
+                            and d.delivery.state == "sent"), None)
         sent_director = next((i for i, d in automatic.items() if d.delivery.state == "sent"), None)
         node_id = sent_manual or (sent_director if sent_director in director_nodes else None)
-        node_id = node_id or next((i for i, draft in drafts.items() if eligible(draft)), None)
+        node_id = node_id or next((i for i, draft in drafts.items() if i not in self._withdrawn
+                                   and self._eligible_draft(report, draft)), None)
         if sent_director and node_id and node_id in drafts:
             # A paused or no-longer-supported retry must not wedge manual work.
             # The game revision still arbitrates any response already in flight.

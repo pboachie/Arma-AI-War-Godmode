@@ -61,6 +61,14 @@ Using the same paths and game account:
 
 Check the dedicated-server startup log for the loaded scenario and for config errors. The loopback-only default is for a local/private baseline. A client on another machine cannot join through the default loopback bind. Stop the game process gracefully before changing its config or profile. Next, [connect the Workshop addon](ADDON_SETUP.md) and test privately before allowing players in.
 
+### Test the readiness candidate privately
+
+For an isolated test, pair Core 1.0.15 with the unreleased middleware v3.1.0 candidate. Keep the scenario dependencies pinned to Everon 1.2.0, Relay Rush 1.0.0, or Dynamic World 1.1.1 as applicable. Use the last qualified published pins for hosting until the candidate has been qualified and released. A game bridge alone can run without readiness.
+
+Give the candidate a separate profile. Install the game key and optional middleware URL there, not in the game config. The game keeps its marker, plan slots and outcome snapshots in that profile. Outcome snapshots are not replayed in a new world by this candidate. Leave `godmode_keeper_off.txt` absent to negotiate. To disable keeper work independently of middleware, create that empty file in the specific server's profile. Verify the game log after its next check. [Profile file reference](ADDON_SETUP.md#keep-the-readiness-profile-private)
+
+Keep the model disabled and check the intended scenario, report and policy echo before adopting Maintain. Mode S dedicated-server qualification and a real-client join test are separate. Do not infer a ready world or a client result from a boot log. [Readiness settings](OPERATIONS.md#configure-opening-readiness) · [Local qualification](DEVELOPMENT.md#qualify-opening-readiness-locally)
+
 ## 4. Decide what to expose
 
 | Service | Default | When to allow ingress |
@@ -77,7 +85,7 @@ RCON is unnecessary for either middleware or addon setup. If you deliberately ne
 
 ## Enable a provider
 
-Leave LLM disabled while validating the addon and network path. When you are ready to send in-game state to an external provider, edit `middleware/.env` privately and set `LLM_PROVIDER` and the matching credential. For example, select `openai` with `OPENAI_API_KEY` or `anthropic` with `ANTHROPIC_API_KEY`. See the [environment template](../middleware/.env.example) for the options. Do not set a fallback unless you intend to allow calls to it too. Never place a provider key in the game config, profile, or addon.
+Leave LLM disabled while validating the addon and network path. AI War Everon supply runs still start by deterministic rules while it is disabled. [Everon side operations](OPERATIONS.md#everon-side-operations) When you are ready to send in-game state to an external provider, edit `middleware/.env` privately and set `LLM_PROVIDER` and the matching credential. For example, select `openai` with `OPENAI_API_KEY` or `anthropic` with `ANTHROPIC_API_KEY`. See the [environment template](../middleware/.env.example) for the options. Do not set a fallback unless you intend to allow calls to it too. Never place a provider key in the game config, profile, or addon.
 
 For Z.ai, select `LLM_PROVIDER=glm` and supply `GLM_API_KEY`. The default `GLM_BASE_URL` is `https://api.z.ai/api/coding/paas/v4/` and the default model is `glm-4.7`. Use a key authorized for your endpoint and workload. Set `GLM_BASE_URL` and `LLM_MODEL` explicitly if using a different supported endpoint or model. [Z.ai key and endpoint guidance](https://docs.z.ai/devpack/notice/api-key-management)
 

@@ -113,6 +113,27 @@
         sectors: [], proposals: [], groups: [], log: [], objectives: []};
   }
 
+  // directorView reaches terrain-mismatch only after the Director read, the game report, the
+  // runtime's session and terrain and the calibrated scope all checked out: the runtime is live for
+  // this match and only the selected map differs, so its `live` is hidden. Not "uncalibrated": the
+  // Director refuses an uncalibrated report (MatchDirector.can_observe), so a runtime shown there is
+  // left over from an earlier read.
+  const directorRuntimeStates = new Set(["live", "terrain-mismatch"]);
+
+  // The pill says what the Director is doing, not only what it is set to. The saved mode acts only
+  // while a negotiated Director runtime is live (a stock Conflict match with Dynamic World). Takes a
+  // directorView result, or the fleet's director scalars, where `live` is a boolean.
+  function directorStatus(view) {
+    const mode = view?.mode;
+    if (!directorEnum(directorModes, mode)) return {text: "Mode unavailable", state: "waiting"};
+    if (mode === "off") return {text: "Off", state: "off"};
+    const name = directorModes[mode].name;
+    const runtime = view.live;
+    const live = runtime === true || directorRuntimeStates.has(view.state)
+      || (typeof runtime === "object" && runtime !== null && !Array.isArray(runtime));
+    return live ? {text: name + " · live", state: "live"} : {text: "Set to " + name + " · no live Director", state: "stale"};
+  }
+
   function directorAction(view, action, fields = {}) {
     if (action === "set_mode") {
       return view.mode && directorEnum(directorModes, fields.mode) && view.mode !== fields.mode
@@ -163,6 +184,12 @@
     let directorModeChoice = "", directorGroupScope = "", gameId = "", serial = 0;
     const wantsDirector = () => getState().visible || byId("show-director").checked;
     const bounds = () => ({min_x: 0, min_z: 0, max_x: getState().span, max_z: getState().span});
+    // A custom Core scenario (AI War - Everon, Relay Rush) reports a native map scope and never a
+    // Dynamic World one. The host passes the game snapshot's native_map_scope as `nativeScope`.
+    const nativeScenario = () => {
+      const context = getState();
+      return !context.scope && typeof context.nativeScope === "object" && context.nativeScope !== null;
+    };
     const currentDirector = () => {
       const context = getState();
       return directorView(director, {scope: context.scope, terrain: context.terrainId, age: context.age,
@@ -241,8 +268,12 @@
       const writing = Boolean(busy);
       mode.value = choice;
       mode.disabled = !current.mode || writing;
-      byId("director-current-mode").textContent = current.mode ? "Current · " + directorModes[current.mode].name : "Mode unavailable";
-      byId("director-mode-help").textContent = directorModes[choice].help;
+      const status = directorStatus(current);
+      const pill = byId("director-current-mode");
+      pill.textContent = status.text;
+      pill.dataset.state = status.state;
+      byId("director-mode-help").textContent = directorModes[choice].help
+        + (status.state === "live" || choice === "off" ? "" : " It has an effect only while a compatible match is connected.");
       byId("director-set-mode").disabled = writing || !directorAction(current, "set_mode", {mode: choice});
       byId("director-pause").disabled = writing || !directorAction(current, "set_mode", {mode: "off"});
 
@@ -281,7 +312,9 @@
         offline: "Game telemetry is unavailable.",
         waiting: "Waiting for a game report.",
         stale: "Game telemetry is stale" + last + ".",
-        unnegotiated: "No live match has negotiated the Director.",
+        unnegotiated: nativeScenario()
+          ? "The Match Director does not run in this scenario. Opening readiness is handled by the Core runtime; see Readiness."
+          : "No live match has negotiated the Director.",
         "session-mismatch": "The Director and latest game report do not match.",
         uncalibrated: "Live reports are hidden because the game terrain bounds do not match.",
         "terrain-mismatch": "Select " + (mapName(director?.live?.terrain_id) || director?.live?.terrain_id || "the live terrain") + " to see the live report.",
@@ -421,7 +454,7 @@
     return {reset, sync, refresh, draw: drawDirectorMap};
   }
 
-  const api = {mount, readDirector, directorView, directorAction, directorMapItems};
+  const api = {mount, readDirector, directorView, directorStatus, directorAction, directorMapItems};
   globalThis.AIWarDashboardDirector = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

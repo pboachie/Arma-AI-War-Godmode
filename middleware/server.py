@@ -35,24 +35,40 @@ import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 from dynamic_world import ContentError, DraftAction, DraftSave, DraftSuggestion, DynamicWorld, DynamicWorldReport, LIVE_SECONDS, suggest_draft
 from director_choice import DIRECTOR_PROMPT
 from intel_orders import MAX_NATIVE_AI_TRACKS, CoreMapIntel, IntelOrders, MapOrder, MapOrders, NativeAITrack
-from match_director import DirectorAction, DirectorRuntime, MatchDirector, SECTORS
+from match_director import DirectorAction, DirectorRuntime, MatchDirector, SECTORS, census_pads
+from opening_census import BODY_LIMIT as SITES_BODY_LIMIT, CensusError, OpeningCensus, parse_frame as parse_census_frame
+from opening_exchange import CONTEXTS as OPENING_CONTEXTS, REPLY_CHARS, ExchangeError, ExchangeResult, OpeningExchange
+from opening_learner import LearnerError, OpeningLearner
+from opening_profiles import evaluate as assess_opening_readiness
+from opening_wire import CoreOpening, CoreRuntime, HELLO_KEY, ROWS_KEY, SYNC_KEY, ZONES_KEY, is_flagged
 from operator_chat_actions import Broadcast, Chaos, COMMAND_PROMPT, EXAMPLES, Hold, NoAction, OperatorAction, SetClock, SetWeather, Waypoint, quick_action
 from side_operations import (
     SIDE_OPERATION_PROMPT,
+    DrawInference,
     SideOperationDecision,
     SideOperationLoop,
     SideOperationReport,
-    parse_side_operation_choice,
+    draw_hostile_sites,
+    fill_route_facts,
+    parse_blind_routes,
+    parse_model_deadline_setting,
+    parse_route_allow_list,
+    parse_rules_setting,
+    parse_side_operation_answer,
+    place_routes,
 )
+from starter_keeper import StarterKeeper, state_path as starter_state_path
 from tactical_objectives import generate_tactical_objectives as _tac_obj_impl
 from tactical_objectives import inject_tactical_intel as _tac_intel_impl
 from terrain_maps import TERRAINS
+from terrain_atlas import load_atlas, load_private
 from placeables import CatalogFrame, LibraryQuery, PlaceableLibrary, PlacementError, PlacementRequest
 
 # Load .env file if present (before any os.getenv calls)
@@ -75,12 +91,15 @@ from agents import AgentOrchestrator, create_orchestrator
 from fastapi import FastAPI, Request, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, field_validator, model_validator
 from auth import APIKeyMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
 from game_registry import (
     DIAGNOSTIC_VIEWS,
     GAME_ID_PATTERN,
     RegistryManager,
+    _director_status,
+    _opening_status,
+    _starter_status,
     fetch_game_snapshot,
     probe_game_summary,
     raise_for_upstream_error,
@@ -864,6 +883,8 @@ class GameSitrep(SitrepModel):
     director_runtime: DirectorRuntime | None = None
     native_ai_tracks: list[NativeAITrack] | None = Field(default=None, max_length=MAX_NATIVE_AI_TRACKS)
     core_map_intel: CoreMapIntel | None = None
+    core_runtime: CoreRuntime | None = None
+    core_opening: CoreOpening | None = None
 
     @field_validator("objective", mode="before")
     @classmethod
@@ -903,7 +924,8 @@ class GameSitrep(SitrepModel):
                 result[field] = [entry for entry in item[-32:] if text_field(entry)]
         return result or None
 
-    @field_validator("side_operations", "dynamic_world", "director_runtime", "native_ai_tracks", "core_map_intel", mode="wrap")
+    @field_validator("side_operations", "dynamic_world", "director_runtime", "native_ai_tracks", "core_map_intel",
+                     "core_runtime", "core_opening", mode="wrap")
     @classmethod
     def validate_optional_extension(cls, value, handler):
         try:
@@ -3943,7 +3965,81 @@ _reset_lock = asyncio.Lock()
 _session_epoch = 0
 _resetting = False
 _summary_jobs: set[asyncio.Task] = set()
-_side_operations = SideOperationLoop()
+
+
+def _startup_choice(name: str, default: str, *choices: str) -> str:
+    value = os.getenv(name, default).strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(choices)}")
+    return value
+
+
+def _startup_toggle(name: str, default: str = "off") -> bool:
+    return _startup_choice(name, default, "off", "on") == "on"
+
+
+_opening_census = OpeningCensus(_STATE_DIR, _read_state_json, _write_state_json)
+_opening_learner = OpeningLearner(
+    _STATE_DIR, _read_state_json, _write_state_json,
+    mode=_startup_choice("GODMODE_OPENING_LEARNING", "on", "on", "frozen", "off"),
+)
+_opening = OpeningExchange(
+    _STATE_DIR, _read_state_json, _write_state_json, census=_opening_census, learner=_opening_learner,
+    mode=_startup_choice("GODMODE_OPENING_MODE", "maintain", "off", "observe", "maintain", "full"),
+    ledger_mode=_startup_choice("GODMODE_LEDGER_MODE", "guard", "observe", "guard", "enforce"),
+    late_scale=_startup_toggle("GODMODE_OPENING_LATE_SCALE"),
+    clear_wire=_startup_toggle("GODMODE_OPENING_CLEAR_WIRE"),
+)
+_starter_enabled = _startup_toggle("GODMODE_STARTER_KEEPER", "on")
+_starter = StarterKeeper(
+    starter_state_path(_STATE_DIR), _read_state_json, _write_state_json,
+    enabled=_starter_enabled and _opening.health()["mode"] in {"maintain", "full"},
+    legacy_arm=_startup_toggle("GODMODE_STARTER_LEGACY_ARM"),
+)
+_report_ingress = count(1)
+_current_report_order = 0
+_legacy_draw = DrawInference()
+_modern_peers: deque[tuple[str, str]] = deque(maxlen=64)
+_opening_world: tuple[str, str, str, str] | None = None
+_opening_base_owners: dict[str, str] | None = None
+_director_seen_scope: tuple[str, str, str] | None = None
+_starter_seen_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _LegacyReadiness:
+    terrain: str
+    scenario: str
+    at: float
+    starter: dict | None
+    side_ops: dict | None
+    director_live: bool | None
+
+    def profile(self, mode: str):
+        now = time.monotonic()
+        return assess_opening_readiness(terrain=self.terrain, scenario=self.scenario, runtime=None, opening=None,
+            starter=self.starter, side_ops=self.side_ops, director_live=self.director_live, keep_clear_zones=0,
+            report_age_s=max(0.0, now - self.at), mode=mode, now=now)
+
+
+_legacy_readiness: _LegacyReadiness | None = None
+
+
+# Side operations start by deterministic rules unless a healthy model chooses
+# first. GODMODE_SIDE_OPERATION_RULES=off restores the model-only behavior.
+_side_operations = SideOperationLoop(
+    rules=parse_rules_setting(os.getenv("GODMODE_SIDE_OPERATION_RULES")),
+    model_deadline=parse_model_deadline_setting(os.getenv("GODMODE_SIDE_OPERATION_MODEL_DEADLINE_S")),
+    routes=parse_route_allow_list(os.getenv("GODMODE_SIDE_OPERATION_ROUTES")),
+    blind_routes=parse_blind_routes(os.getenv("GODMODE_SIDE_OPERATION_BLIND_ROUTES")),
+    weight=lambda route: _opening_learner.route_weight("everon", "ai_war_everon", route),
+)
+# With the rules on, consecutive unusable model answers pause side-operation
+# model calls so a broken provider costs no slot and no delay.
+_SIDE_MODEL_FAILURE_LIMIT = 2
+_SIDE_MODEL_PAUSE_SECONDS = 600.0
+_side_model_failures = 0
+_side_model_retry_at = 0.0
 _dynamic_world = DynamicWorld(_STATE_DIR / "dynamic_world_state" / "drafts.json", _read_state_json, _write_state_json)
 _intel_orders = IntelOrders()
 _placeables = PlaceableLibrary()
@@ -6577,12 +6673,12 @@ _last_objective_time: float = 0.0
 
 def _generate_dynamic_objectives(batch: dict, game_state: Optional[dict]) -> dict:
     """Delegate to tactical_objectives module."""
-    return _tac_obj_impl(batch, game_state)
+    return _tac_obj_impl(batch, game_state, terrain_id=(game_state or {}).get("terrain_id"))
 
 
 def _inject_tactical_intel(batch: dict, game_state: Optional[dict]) -> dict:
     """Delegate to tactical_objectives module for radio intel."""
-    return _tac_intel_impl(batch, game_state)
+    return _tac_intel_impl(batch, game_state, terrain_id=(game_state or {}).get("terrain_id"))
 
 
 def _OLD_generate_dynamic_objectives(batch, game_state):  # noqa: dead code
@@ -7452,6 +7548,7 @@ async def lifespan(app: FastAPI):
             log.info("RCON: disconnected")
         _agent_orchestrator = None
         await _cancel_session_work()
+        _opening.flush()
         if _campaign_autosave_task is not None and not _campaign_autosave_task.done():
             _campaign_autosave_task.cancel()
             await asyncio.gather(_campaign_autosave_task, return_exceptions=True)
@@ -7677,12 +7774,15 @@ _DASHBOARD_FRAGMENTS = (
     ("<!-- GODMODE_DASHBOARD_AUTHOR_PANEL -->", "dashboard-author.html"),
     ("<!-- GODMODE_DASHBOARD_DIRECTOR_PANEL -->", "dashboard-director.html"),
     ("<!-- GODMODE_DASHBOARD_PLACEABLES_PANEL -->", "dashboard-placeables.html"),
+    ("<!-- GODMODE_DASHBOARD_OPENING_PANEL -->", "dashboard-opening.html"),
     ("/* GODMODE_TACTICAL_MAP_CSS */", "tactical-map.css"),
     ("/* GODMODE_DASHBOARD_AUTHOR_CSS */", "dashboard-author.css"),
     ("/* GODMODE_DASHBOARD_PLACEABLES_CSS */", "dashboard-placeables.css"),
+    ("/* GODMODE_DASHBOARD_OPENING_CSS */", "dashboard-opening.css"),
 )
 # One inline script: the dashboard entry point runs after the modules it uses.
-_DASHBOARD_SCRIPTS = ("tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard-placeables.js", "dashboard.js")
+_DASHBOARD_SCRIPTS = ("tactical-map.js", "dashboard-author.js", "dashboard-director.js", "dashboard-placeables.js",
+                      "dashboard-opening.js", "dashboard.js")
 
 
 def _dashboard_asset(name: str) -> str:
@@ -7838,6 +7938,123 @@ async def dashboard_director_action(request: Request):
             if _background_llm_task and not _background_llm_task.done():
                 _background_llm_task.cancel()
         return result
+
+
+_OpeningRevision = Annotated[int, Field(ge=0, le=2_147_483_647)]
+_OpeningSession = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")]
+_OpeningSite = Annotated[str, Field(pattern=r"^[a-z0-9_]{3,40}$")]
+
+
+class _OpeningActionFields(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+class _OpeningModeAction(_OpeningActionFields):
+    action: Literal["set_mode"]
+    mode: Literal["off", "observe", "maintain", "full"]
+    revision: _OpeningRevision
+
+
+class _OpeningWorldAction(_OpeningActionFields):
+    action: Literal["replan", "stand_down", "clear"]
+    revision: _OpeningRevision
+    session_id: _OpeningSession
+
+
+class _OpeningSiteAction(_OpeningActionFields):
+    action: Literal["ban", "unban", "pin", "unpin"]
+    site_id: _OpeningSite
+
+
+class _OpeningThemeAction(_OpeningActionFields):
+    action: Literal["force_theme"]
+    theme: str = Field(pattern=r"^[a-z0-9_]{0,40}$")
+
+
+class _OpeningLearningAction(_OpeningActionFields):
+    action: Literal["freeze", "unfreeze"]
+
+
+class _OpeningExportAction(_OpeningActionFields):
+    action: Literal["export"]
+    terrain_id: Literal["everon", "arland"]
+    scenario_id: Literal["ai_war_everon", "relay_rush", "conflict"]
+
+
+class _OpeningResetAction(_OpeningExportAction):
+    action: Literal["reset"]
+    confirm: Literal["everon", "arland"]
+
+
+class _OpeningRestoreAction(_OpeningActionFields):
+    # Explicitly refuse restoration. There is no mutable per-post action.
+    action: Literal["restore"]
+    site_id: _OpeningSite | None = None
+    session_id: _OpeningSession | None = None
+    revision: _OpeningRevision | None = None
+
+
+class _OpeningAction(RootModel):
+    root: Annotated[_OpeningModeAction | _OpeningWorldAction | _OpeningSiteAction | _OpeningThemeAction
+                    | _OpeningLearningAction | _OpeningExportAction | _OpeningResetAction | _OpeningRestoreAction,
+                    Field(discriminator="action")]
+
+
+@app.get("/api/dashboard/opening", include_in_schema=False)
+async def dashboard_opening():
+    view = _opening.view()
+    runtime = view["runtime"]
+    if not runtime or runtime["stage"] != "full":
+        # The exchange keeps historical state for resuming a session. It is not
+        # the current game's map, starter, or operation while full telemetry is absent.
+        view.update(opening=None, operation=None, decision=None, sites=[], zones=[], frontier=[],
+                    starter=None, director_leased=None, log=[])
+    if _legacy_readiness is not None and runtime is None:
+        age = max(0.0, time.monotonic() - _legacy_readiness.at)
+        profile = _legacy_readiness.profile(view["mode"]["mode"])
+        atlas = profile.check("atlas")
+        view.update(profile=profile.as_dict(), report_age_s=age,
+                    atlas="ok" if atlas and atlas.state == "ok" else "missing")
+        if age < LIVE_SECONDS:
+            view["starter"] = _legacy_readiness.starter
+    return view
+
+
+@app.post("/api/dashboard/opening/action", include_in_schema=False)
+async def dashboard_opening_action(request: Request):
+    epoch, world = _session_epoch, _opening_world
+    action = (await _read_content_request(request, _OpeningAction, "Select a valid Readiness action.")).root
+    payload = action.model_dump()
+    async with _state_lock:
+        if _resetting or epoch != _session_epoch or world != _opening_world:
+            raise HTTPException(status_code=409, detail="The match changed. Reload Readiness.")
+        if isinstance(action, _OpeningRestoreAction):
+            raise HTTPException(status_code=409, detail="Posts cannot be restored from the dashboard.")
+        if not isinstance(action, _OpeningModeAction):
+            view = _opening.view()
+            runtime = view["runtime"]
+            age = view["report_age_s"]
+            if (not world or not runtime or runtime["stage"] != "full" or age is None or age >= LIVE_SECONDS
+                    or (runtime["session_id"], runtime["terrain_id"], runtime["scenario_id"])
+                    != (world[0], world[2], world[3])):
+                raise HTTPException(status_code=409, detail="Wait for a full report from the current game.")
+            if isinstance(action, _OpeningWorldAction):
+                if action.action in {"clear", "replan"} and (
+                    runtime["presence"]["connected"] or runtime["presence"]["deployed"]
+                    or runtime["presence"]["phase"] not in {"starting", "empty", "staging", "unattended", "cooldown"}
+                ):
+                    raise HTTPException(status_code=409, detail="Re-plan requires an idle game.")
+            else:
+                terrain, scenario = world[2:]
+                if (terrain, scenario) not in OPENING_CONTEXTS or (
+                    isinstance(action, _OpeningExportAction) and (action.terrain_id, action.scenario_id) != (terrain, scenario)
+                ):
+                    raise HTTPException(status_code=409, detail="The learning context is not the current game.")
+                payload.update(terrain_id=terrain, scenario_id=scenario)
+        try:
+            return _opening.action(payload)
+        except (ExchangeError, LearnerError) as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.reason) from None
 
 
 class _OperatorChatMessage(BaseModel):
@@ -8223,19 +8440,24 @@ async def dashboard_game_diagnostic_view(game_id: str, view: str):
     return data
 
 
-async def _read_bounded_json_body(request: Request, limit_bytes: int, label: str) -> bytes:
+async def _read_capped_body(request: Request, limit_bytes: int, label: str) -> bytes:
     raw = bytearray()
     async for chunk in request.stream():
         if len(raw) + len(chunk) > limit_bytes:
             raise HTTPException(status_code=413, detail=f"{label} exceeds size limit")
         raw.extend(chunk)
+    return bytes(raw)
+
+
+async def _read_bounded_json_body(request: Request, limit_bytes: int, label: str) -> bytes:
+    raw = await _read_capped_body(request, limit_bytes, label)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise HTTPException(status_code=400, detail="Invalid JSON") from None
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="Expected a JSON object")
-    return bytes(raw)
+    return raw
 
 
 async def _placeable_payload(request: Request, model, limit: int):
@@ -8266,6 +8488,26 @@ async def game_master_placeables(request: Request):
         return _placeable_call(_placeables.sync, frame)
 
 
+@app.post("/api/game-master/sites", include_in_schema=False)
+async def game_master_sites(request: Request):
+    epoch, world = _session_epoch, _opening_world
+    try:
+        async with asyncio.timeout(6):
+            raw = await _read_capped_body(request, SITES_BODY_LIMIT, "Census frame")
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail="Census upload timed out") from None
+    async with _state_lock:
+        if _resetting or epoch != _session_epoch or world != _opening_world:
+            raise HTTPException(status_code=409, detail="The match changed during the census upload.")
+        try:
+            frame = parse_census_frame(raw)  # E5's cursor range, never the legacy wire pre-parser
+            if world != (frame.session_id, frame.instance, frame.terrain_id, frame.scenario_id):
+                raise HTTPException(status_code=409, detail="Wait for a full report from the current game.")
+            return _opening.sites(frame)
+        except CensusError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+
 @app.post("/api/dashboard/placeables/search", include_in_schema=False)
 async def dashboard_placeables_search(request: Request):
     query = await _placeable_payload(request, LibraryQuery, 2048)
@@ -8287,6 +8529,7 @@ _FIELD_READS = {
     "intel": ("/api/dashboard/intel", dashboard_intel),
     "director": ("/api/dashboard/director", dashboard_director),
     "director-replay": ("/api/dashboard/director/replay", dashboard_director_replay),
+    "opening": ("/api/dashboard/opening", dashboard_opening),
 }
 _FIELD_WRITES = {
     "drafts": ("/api/dashboard/content/drafts", dashboard_content_save),
@@ -8295,6 +8538,7 @@ _FIELD_WRITES = {
     "order": ("/api/dashboard/intel/order", dashboard_intel_order),
     "orders": ("/api/dashboard/intel/orders", dashboard_intel_orders),
     "director-action": ("/api/dashboard/director/action", dashboard_director_action),
+    "opening_action": ("/api/dashboard/opening/action", dashboard_opening_action),
     "placeables-search": ("/api/dashboard/placeables/search", dashboard_placeables_search),
     "placeables-place": ("/api/dashboard/placeables/place", dashboard_placeables_place),
 }
@@ -8335,6 +8579,11 @@ async def dashboard_game_field_action(game_id: str, action: str, request: Reques
             raw = await _read_bounded_json_body(request, 8192, "Field action")
     except TimeoutError:
         raise HTTPException(status_code=408, detail="Content request timed out") from None
+    if action == "opening_action":
+        try:
+            _OpeningAction.model_validate_json(raw)
+        except ValidationError:
+            raise HTTPException(status_code=422, detail="Select a valid Readiness action.") from None
     status, data, err = await _game_registry.remote_request(entry, "POST", path, body=raw, timeout=6.0)
     if status != 200 or not isinstance(data, dict):
         raise_for_upstream_error(status, data, err, action="Field action")
@@ -8428,25 +8677,55 @@ def _sanitize_response(commands: dict) -> dict:
     }
 
 
+def _side_model_available() -> bool:
+    """A model may rank the offers. With the rules on it is never required for a start."""
+    if not _llm_enabled():
+        return False
+    return not _side_operations.rules or (time.time() >= _circuit_open_until and time.monotonic() >= _side_model_retry_at)
+
+
+def _side_model_status() -> str:
+    """disabled, paused (rules decide without a model call) or available."""
+    if not _llm_enabled():
+        return "disabled"
+    return "available" if _side_model_available() else "paused"
+
+
 async def _choose_side_operation(
     decision: SideOperationDecision, mission_state: dict | None, campaign_id: str, epoch: int,
 ) -> None:
-    choice = 0
+    global _side_model_failures, _side_model_retry_at
+    choice = None
     try:
         messages = [
             SystemMessage(content=SIDE_OPERATION_PROMPT),
             HumanMessage(content=decision.prompt_data(mission_state)),
         ]
-        async with asyncio.timeout(75.0):
+        async with asyncio.timeout(_side_operations.model_deadline if _side_operations.rules else 75.0):
             response = await _invoke_llm_with_retry(_get_llm(), messages, caller_label="side_operation")
-        choice = parse_side_operation_choice(_provider_response_text(response))
+        choice = parse_side_operation_answer(_provider_response_text(response))
     except Exception as exc:
         log.warning("Side-operation selection unavailable: %s", _provider_error_label(exc))
 
     async with _state_lock:
+        if _side_operations.rules:
+            # Raised, timed out or unparseable. Any parseable answer, including 0, clears the count.
+            if choice is None:
+                _side_model_failures += 1
+                if _side_model_failures >= _SIDE_MODEL_FAILURE_LIMIT:
+                    _side_model_retry_at = time.monotonic() + _SIDE_MODEL_PAUSE_SECONDS
+                    log.warning("Side-operation model calls paused for %.0f s after %d unusable answers; "
+                                "rules decide meanwhile", _SIDE_MODEL_PAUSE_SECONDS, _side_model_failures)
+            else:
+                _side_model_failures = 0
         current = (not _resetting and epoch == _session_epoch
                    and campaign_id == _campaign_state.campaign_id and _llm_enabled())
-        _side_operations.resolve(decision, choice if current else 0)
+        if current:
+            _side_operations.resolve(decision, choice)
+        elif _side_operations.rules:
+            _side_operations.discard(decision)
+        else:
+            _side_operations.resolve(decision, 0)
 
 
 def _advance_side_operations(report: SideOperationReport | None, game_state: dict, epoch: int,
@@ -8455,15 +8734,24 @@ def _advance_side_operations(report: SideOperationReport | None, game_state: dic
     global _side_operation_task
     campaign_id = _campaign_state.campaign_id
     scope = (game_state["mission_id"], campaign_id, epoch)
-    if not _side_operations.observe(report, scope, can_start=can_start and _llm_enabled() and game_state["player_count"] > 0):
+    decides = _llm_enabled() or _side_operations.rules
+    if not _side_operations.observe(report, scope, can_start=can_start and decides and game_state["player_count"] > 0):
         return None
     start = _side_operations.take_start()
     if start is None and (_side_operation_task is None or _side_operation_task.done()):
         decision = _side_operations.begin_decision()
         if decision is not None:
-            _side_operation_task = asyncio.create_task(
-                _choose_side_operation(decision, game_state.get("mission_state"), campaign_id, epoch),
-            )
+            if _side_model_available():
+                _side_operation_task = asyncio.create_task(
+                    _choose_side_operation(decision, game_state.get("mission_state"), campaign_id, epoch),
+                )
+            else:
+                # Rules decide in this request. The start leaves on this reply.
+                _side_operations.resolve(decision, None)
+                start = _side_operations.take_start()
+    if start is not None:
+        log.info("Side operation %s on %s proposed by %s", start["kind"], start["route_id"],
+                 _side_operations.last_start["source"])
     return start
 
 
@@ -8880,12 +9168,193 @@ def _capture_match_intel(game_state: dict) -> dict:
     return intel
 
 
+def _ground_point(value, terrain: str | None) -> tuple[float, float] | None:
+    """Check report coordinates before SITREP clamping can turn invalid input into a map point."""
+    if (terrain not in TERRAINS or not isinstance(value, list) or len(value) != 3
+            or any(type(v) not in (int, float) or not -_MAP_BOUND <= v <= _MAP_BOUND for v in value)):
+        return None
+    x, z = value[0], value[2]
+    x0, z0, x1, z1 = TERRAINS[terrain].extent
+    return (x, z) if x0 <= x <= x1 and z0 <= z <= z1 and _is_valid_player_position(value) else None
+
+
+def _opening_roster(rows: list, players: list[SitrepPlayer], terrain: str | None):
+    points, verified = [], defaultdict(list)
+    ids = [player.player_id for player in players]
+    unique = len(ids) == len(set(ids))
+    for raw, player in zip(rows, players):
+        point = _ground_point(raw.get("position", raw.get("pos")), terrain)
+        if point is None:
+            continue
+        health = player.health_pct if player.health_pct is not None else player.health
+        if health is not None and health <= 0:
+            continue
+        points.append(point)
+        faction = player.faction.upper()
+        if unique and player.player_id > 0 and health is not None and health > 0 and faction in {"US", "USSR", "FIA"}:
+            verified[faction].append(point)
+    return points, verified
+
+
+def _opening_runtime(sitrep: GameSitrep, flagged: bool) -> CoreRuntime | None:
+    runtime = sitrep.core_runtime if flagged else None
+    if runtime is None:
+        return None
+    identity = (runtime.terrain_id, runtime.scenario_id)
+    if identity not in OPENING_CONTEXTS or runtime.stage not in {"hello", "full"}:
+        return None
+    # Session IDs belong to distinct protocols. The verified terrain and scenario must agree.
+    for scope in (sitrep.dynamic_world, sitrep.core_map_intel, sitrep.director_runtime):
+        if scope is not None and (scope.terrain_id, scope.scenario_id) != identity:
+            return None
+    return runtime
+
+
+def _director_opening_context(report: DynamicWorldReport, runtime: DirectorRuntime | None, game_state: dict,
+                              unit_rows: tuple[list, list]):
+    """Join this report's Director assignments to known bodies, not older or native tracks."""
+    live_nodes = {row.node_id for row in report.nodes if row.state in {"active", "hidden"}}
+    points = [(entry.node.x, entry.node.z) for ident, entry in _dynamic_world.director_nodes(report).items()
+              if ident in live_nodes and not entry.outcome]
+    points.extend((row["node"]["x"], row["node"]["z"]) for row in _dynamic_world.view(include_secrets=True)["drafts"]
+                  if row["terrain_id"] == report.terrain_id and row["node_id"] in live_nodes)
+    if runtime is None:
+        return points, None
+    leased = {row.group_id for row in runtime.assignments if row.state == "started" and row.role != "manual"}
+    units = {}
+    duplicates = set()
+    seen = set()
+    rows = (pair for raw_rows, key in zip(unit_rows, ("friendly_units", "enemy_units"))
+            for pair in zip(raw_rows, game_state[key]))
+    for raw, unit in rows:
+        ident = unit["unit_id"]
+        if ident not in leased:
+            continue
+        if ident in seen:
+            duplicates.add(ident)
+        seen.add(ident)
+        if unit["unit_type"] == "infantry_squad" and unit["health_pct"] > 0 and unit["strength"] > 0:
+            units[ident] = (unit["strength"], _ground_point(raw.get("position"), report.terrain_id))
+    for ident in leased - duplicates:
+        if ident in units and (point := units[ident][1]) is not None:
+            points.append(point)
+    joined = set(units) - duplicates
+    return points, sum(strength for strength, _ in units.values()) if joined == leased else None
+
+
+def _plan_scoped_director(report, runtime, game_state, intel, core, atlas):
+    facts = core.facts if core and core.has("facts") else None
+    draw = atlas.draw_for_hq(facts.hq_us) if atlas and facts and facts.ready and not facts.draw_unknown else None
+    bases = _opening_census.bases(core.session_id) if core else ()
+    pads = census_pads(bases, atlas.zones(core.scenario_id, draw) if draw else ())
+    if draw and _director.draw_sectors:
+        # Atlas.sectors returns atlas coordinates. Only permit a post verdict that actually
+        # resolved at the static anchor, never a waypoint or a displaced position.
+        usable = _opening_census.usable(core.session_id, "post")
+
+        def sectors(terrain, requested_draw):
+            if (terrain, requested_draw) != (core.terrain_id, draw):
+                return None
+            allowed = {ident for ident, row in usable.items()
+                       if row.off == 0 and not row.has(2048) and (site := atlas.by_wire_id(ident))
+                       and math.dist((site.x, site.z), (row.x, row.z)) <= 0.15}
+            return atlas.sectors(draw, allowed)
+
+        _director.set_sector_provider(sectors)
+    try:
+        return _director.plan(report, runtime, game_state, _dynamic_world,
+                              _pick_director_offer if _llm_enabled() else None, intel=intel, draw=draw, pads=pads)
+    finally:
+        _director.set_sector_provider(None)
+
+
+def _side_report_with_facts(side, core, result, atlas, points, *, legacy_session, confirmed_empty):
+    if side is None:
+        return None
+    if core and (core.terrain_id, core.scenario_id) == ("everon", "ai_war_everon"):
+        bases = {row.site_id: (row.x, row.z, row.r) for row in _opening_census.bases(core.session_id)}
+        facts = core.facts if core.has("facts") else None
+        sites, hostile = place_routes(facts=facts, base_owners=_opening_base_owners, base_positions=bases,
+                                     census_sites=result.side_op_sites, atlas=atlas)
+        if sites:
+            return fill_route_facts(side, site_positions=sites, hostile_sites=hostile | result.route_hostile_sites,
+                                    keeper_points=result.keeper_points, player_positions=points)
+        if result.side_op_sites:
+            # Partial facts can prove danger, not safety. Do not promote any other route
+            # to placed when ownership, HQ or even the current draw is unavailable.
+            def base_position(site):
+                if site in bases:
+                    return bases[site]
+                row = atlas.base(site) if atlas else None
+                return (row.x, row.z, row.radius_m) if row else None
+
+            enemy = None
+            hostile_bases = []
+            if facts and facts.ready and facts.player_faction in {"us", "ussr"}:
+                if not facts.draw_unknown and facts.hq_us != facts.hq_ussr:
+                    enemy = base_position(facts.hq_ussr if facts.player_faction == "us" else facts.hq_us)
+                hostile_bases = [pos for site, owner in (_opening_base_owners or {}).items()
+                                 if owner and owner != facts.player_faction and (pos := base_position(site))]
+            known_hazards = draw_hostile_sites(result.side_op_sites, enemy_hq=enemy[:2] if enemy else None,
+                                              hostile_bases=hostile_bases)
+            return fill_route_facts(side, site_positions=result.side_op_sites,
+                                    hostile_sites=result.route_hostile_sites | known_hazards,
+                                    keeper_points=result.keeper_points, player_positions=points, hazards_only=True)
+    elif legacy_session and atlas:
+        draw = _legacy_draw.observe(legacy_session, atlas, points, confirmed_empty=confirmed_empty)
+        if draw:
+            private = load_private(_STATE_DIR, "everon", "ai_war_everon")
+            sites, hostile = place_routes(facts=None, private_sites=private.side_sites, atlas=atlas, inferred_draw=draw)
+            return fill_route_facts(side, site_positions=sites, hostile_sites=hostile,
+                                    keeper_points=(), player_positions=points)
+    return side
+
+
+def _readiness_side_context(side: SideOperationReport | None) -> dict | None:
+    if side is None:
+        return None
+    status = {**_side_operations.status(), "model": _side_model_status()}
+    if status["revision"] != side.revision:
+        return None
+    # WP-M7's check consumes allowed_routes. For this read model supply the count of
+    # draw-valid routes instead of the operator allow-list alone. Preserve item 6 health.
+    if status["rules"] and status["model"] != "available":
+        status["allowed_routes"] = status["valid_routes"]
+    elif all(route.hostile is True for route in side.routes):
+        status["allowed_routes"] = 0
+    return status
+
+
 @app.post("/api/game-master")
 async def game_master(request: Request):
-    global _background_llm_task
+    global _background_llm_task, _current_report_order, _opening_world, _opening_base_owners
+    global _director_seen_scope, _starter_seen_at, _legacy_readiness
+    flagged = is_flagged(request.query_params.getlist(HELLO_KEY))
+    order = next(_report_ingress)  # before the body can suspend this request
     epoch = _session_epoch
+
+    def report_is_current() -> bool:
+        return not _resetting and epoch == _session_epoch and order == _current_report_order
+
+    def opening_reply(batch: dict, result: ExchangeResult | None = None) -> dict:
+        if not flagged:
+            return batch
+        if not report_is_current():
+            result = None
+        if result is not None and result.sync is not None:
+            # Preflight the actual compact UTF-8 response before attach_reply can
+            # mark an operation sent. Compatible with either pinned or reviewed M6.
+            candidate = {**batch, HELLO_KEY: True, SYNC_KEY: result.sync}
+            if result.rows is not None:
+                candidate[ROWS_KEY] = result.rows
+            if result.zones is not None:
+                candidate[ZONES_KEY] = result.zones
+            if len(JSONResponse(candidate).body) > REPLY_CHARS:
+                result = None
+        return _opening.attach_reply(batch, flagged=True, result=result)
+
     if _resetting:
-        return _game_command_batch(empty_response())
+        return opening_reply(_game_command_batch(empty_response()))
 
     async with _state_lock:
         stats["total_requests"] += 1
@@ -8914,9 +9383,14 @@ async def game_master(request: Request):
             if old_key in game_state and new_key not in game_state:
                 game_state[new_key] = game_state.pop(old_key)
         validated = GameSitrep(**game_state)
+        roster_rows = game_state.get("players", [])
+        unit_rows = (game_state.get("friendly_units", []), game_state.get("enemy_units", []))
+        modern_signal = (HELLO_KEY in request.query_params or "core_runtime" in game_state or "core_opening" in game_state)
         # Authored content (including hidden status) does not enter cached
         # telemetry, replays, prompt data, or the ordinary situation feed.
-        game_state = validated.model_dump(exclude_none=True, exclude={"dynamic_world", "director_runtime", "native_ai_tracks", "core_map_intel"})
+        game_state = validated.model_dump(exclude_none=True, exclude={
+            "dynamic_world", "director_runtime", "native_ai_tracks", "core_map_intel", "core_runtime", "core_opening",
+        })
         session_id = validated.mission_id or _active_session
         if not _valid_session_id(session_id):
             raise ValueError("Invalid session identifier")
@@ -8930,7 +9404,7 @@ async def game_master(request: Request):
             stats["total_errors"] += 1
             stats["parse_failures"] = stats.get("parse_failures", 0) + 1
         # Preserve the game client's expected empty command batch shape.
-        return _sanitize_response(empty_response())
+        return opening_reply(_sanitize_response(empty_response()))
 
     # Display names belong to the authenticated map, not model prompts or replays.
     player_names = {}
@@ -8957,15 +9431,15 @@ async def game_master(request: Request):
     mission_time = game_state.get("mission_time_seconds", 0)
     llm_enabled = _llm_enabled()
     async with _state_lock:
-        if _resetting or epoch != _session_epoch:
-            return _game_command_batch(empty_response())
+        if _resetting or epoch != _session_epoch or order <= _current_report_order:
+            return opening_reply(_game_command_batch(empty_response()))
+        _current_report_order = order
+        now = time.monotonic()
         report = validated.dynamic_world
         map_scope = {"session_id": report.session_id, "terrain_id": report.terrain_id,
                      "calibrated": report.calibrated} if report else None
         core_map_intel = validated.core_map_intel if report is None and validated.director_runtime is None else None
         native_map_scope = core_map_intel.map_scope() if core_map_intel else None
-        game_history.append({"timestamp": time.time(), "state": game_state,
-                             "player_names": player_names, "map_scope": map_scope, "native_map_scope": native_map_scope})
         source_time = validated.mission_time_seconds if "mission_time_seconds" in validated.model_fields_set else None
         runtime = validated.director_runtime
         opted_in = _director.can_observe(report, runtime, session_id, source_time)
@@ -8978,19 +9452,126 @@ async def game_master(request: Request):
         tactical_intel = None
         blocked_groups = set()
         current = False
+        storage_failed = False
         try:
             current = not (write_mode and stale_director) and _dynamic_world.observe(report, director_confirmed=opted_in)
-            if current or report is None:
-                _intel_orders.observe(report, game_state, validated.native_ai_tracks, core_map_intel=core_map_intel)
-                if not stale_director:
-                    opted_in = _director.observe(report, runtime, game_state, source_time)
+            if (current or report is None) and not stale_director:
+                opted_in = _director.observe(report, runtime, game_state, source_time)
+        except ContentError:
+            _dynamic_world.disconnect()
+            _intel_orders.observe(None, {})
+            _director.observe(None, None, game_state, None)
+            current = advertised = known = opted_in = False
+            storage_failed = True
+            log.warning("Dynamic World storage unavailable; legacy game loop continues")
+
+        director_owns = write_mode and (known or advertised)
+        report_current = (current and not stale_director) or report is None or storage_failed
+        dw_scope = (report.session_id, report.terrain_id, session_id) if current and not stale_director and report.calibrated else None
+        if dw_scope and opted_in:
+            _director_seen_scope = dw_scope
+        elif (dw_scope and dw_scope != _director_seen_scope) or core_map_intel:
+            _director_seen_scope = None
+
+        pickup_id = _pickup_id(request)
+        side = validated.side_operations
+        keys = [(protocol, ident) for protocol, ident in (
+            ("pickup", pickup_id), ("world", report.session_id if report else None),
+            ("map", core_map_intel.session_id if core_map_intel else None),
+            ("side", side.session_id if side else None),
+        ) if ident]
+        keys = keys or [("source", session_id)]
+        if modern_signal and report_current:
+            for key in keys:
+                if key in _modern_peers:
+                    _modern_peers.remove(key)
+                _modern_peers.append(key)
+        legacy = not modern_signal and not any(key in _modern_peers for key in keys)
+        legacy_side = legacy and report is None and side is not None and (
+            core_map_intel is None or core_map_intel.scenario_id == "ai_war_everon")
+        reported_core = _opening_runtime(validated, flagged)
+        director_content, director_leased = [], None
+        if dw_scope and reported_core and reported_core.is_full:
+            director_content, director_leased = _director_opening_context(
+                report, runtime if opted_in else None, game_state, unit_rows)
+
+        result = ExchangeResult()
+        announced_scope = ((reported_core.session_id, pickup_id, reported_core.terrain_id, reported_core.scenario_id)
+                           if reported_core else None)
+        # A new advertisement gets the hello, but only a valid full report can
+        # replace a different paired world. Keep its sites authority until then.
+        unrelated_advert = bool(reported_core and not reported_core.is_full and _opening_world
+                                 and announced_scope != _opening_world)
+        if not unrelated_advert and report_current:
+            opening = validated.core_opening if reported_core and reported_core.shed != 7 else None
+            result = _opening.observe(
+                reported_core, opening, flagged=flagged, instance_id=pickup_id, report_order=order,
+                player_positions=[], dynamic_world_session=dw_scope[0] if dw_scope else None,
+                director_content=director_content, now=now, spawn_anchors=game_state["spawn_anchors"],
+            )
+            if result.runtime_live and reported_core:
+                if _opening_world != announced_scope:
+                    _opening_base_owners = None
+                _opening_world = announced_scope
+                if reported_core.bases is not None:
+                    owners = {row.site_id: row.owner for row in reported_core.bases}
+                    facts = reported_core.facts
+                    _opening_base_owners = owners if (
+                        reported_core.has("facts") and facts and facts.ready
+                        and facts.hq_us in owners and facts.hq_ussr in owners
+                        and len(owners) == len(reported_core.bases)
+                        and set(owners.values()) <= {"", "us", "ussr", "fia"}
+                    ) else None
+                elif (facts := reported_core.facts) and facts.ready and _opening_base_owners is not None and (
+                    facts.hq_us not in _opening_base_owners or facts.hq_ussr not in _opening_base_owners
+                ):
+                    _opening_base_owners = None
+            elif not reported_core or not reported_core.is_full:
+                _opening_world = _opening_base_owners = None
+                _opening.set_readiness_context()
+
+        core = reported_core if result.runtime_live else None
+        rejected_full = bool(reported_core and reported_core.is_full and not result.runtime_live)
+        opening_current = not (rejected_full or unrelated_advert)
+        terrain = (core.terrain_id if core else report.terrain_id if dw_scope else
+                   core_map_intel.terrain_id if core_map_intel else None)
+        if terrain:
+            game_state["terrain_id"] = terrain  # verified and safe for model-path grid labels
+        atlas = load_atlas(terrain or "everon") if terrain or legacy_side else None
+        points, verified = _opening_roster(roster_rows, validated.players, terrain or ("everon" if legacy_side else None))
+        game_history.append({"timestamp": time.time(), "state": game_state,
+                             "player_names": player_names, "map_scope": map_scope, "native_map_scope": native_map_scope})
+        starter = None
+        try:
+            if current or (report is None and not storage_failed):
+                _intel_orders.observe(report, game_state, validated.native_ai_tracks, core_map_intel=core_map_intel,
+                                      exclude_points=result.keeper_points)
+            if dw_scope and (report.terrain_id, report.scenario_id) == ("arland", "conflict"):
+                _starter.enabled = _starter_enabled and _opening.health()["mode"] in {"maintain", "full"}
+                deferred = _director.hold_deferred_since() if opted_in else None
+                # A rejected or advertisement-only Core cannot validate a queued
+                # starter operation. Still step so it can withdraw before relay.
+                starter_core = core if core and core.has("facts") else None
+                positions = []
+                verified_points = [point for faction_points in verified.values() for point in faction_points]
+                if (starter_core and len(verified_points) == core.presence.deployed
+                        and all(len(verified[f]) == getattr(core.presence, f.lower()) for f in ("US", "USSR", "FIA"))):
+                    positions = verified_points
+                if legacy and 0 < len(roster_rows) <= player_count:
+                    positions = verified_points
+                _starter.step(_dynamic_world, report, starter_core, result.starter_objective, result.starter_alternates,
+                              atlas, positions, max(0.0, now - deferred) if deferred is not None else None,
+                              time.time(), legacy_us_positions=verified["US"] if legacy and positions else None)
+                _starter_seen_at = now
+                starter = _starter.status()
+            elif opening_current and report_current:
+                _starter.reset()
+                _starter_seen_at = None
             if current:
                 permitted = set()
                 if opted_in:
                     tactical_intel = _capture_match_intel(game_state)
-                    permitted = _director.plan(report, runtime, game_state, _dynamic_world,
-                                               _pick_director_offer if _llm_enabled() else None,
-                                               intel=tactical_intel)
+                    permitted = _plan_scoped_director(report, runtime, game_state, tactical_intel, core, atlas)
                 content_sync = _dynamic_world.relay(report, director_nodes=permitted)
                 if opted_in:
                     _director.observe_manual(_intel_orders.recent_manual_groups(report))
@@ -9001,30 +9582,55 @@ async def game_master(request: Request):
             _dynamic_world.disconnect()
             _intel_orders.observe(None, {})
             _director.observe(None, None, game_state, None)
-            current = advertised = known = False
+            current = director_owns = opted_in = False
             log.warning("Dynamic World storage unavailable; legacy game loop continues")
             content_sync = director_sync = None
-        director_owns = write_mode and (known or advertised)
-        pickup_id = _pickup_id(request)
         placeables_enabled = request.query_params.getlist("placeables_v1") == ["1"] and _placeables.announce(pickup_id)
         delivery = _observe_delivery(session_id, pickup_id,
                                      llm_enabled and player_count > 0 and not director_owns)
         if director_owns and current and _background_llm_task and not _background_llm_task.done():
             _background_llm_task.cancel()
-        side_start = (None if director_owns and not current else _advance_side_operations(
-            validated.side_operations, game_state, epoch, can_start=not director_owns,
-        ))
+        side_start = None
+        if opening_current and (current or not director_owns) and (not modern_signal or report_current):
+            legacy_session = ((core_map_intel.session_id if core_map_intel else side.session_id) if legacy_side else None)
+            side = _side_report_with_facts(side, core, result, atlas, points, legacy_session=legacy_session,
+                                          confirmed_empty="player_count" in validated.model_fields_set
+                                          and player_count == 0 and not roster_rows)
+            side_start = _advance_side_operations(side, game_state, epoch, can_start=not director_owns)
+            learn_routes = legacy_side or bool(core and (core.terrain_id, core.scenario_id) == ("everon", "ai_war_everon"))
+            for route, event in _side_operations.take_route_events():
+                if learn_routes:
+                    _opening_learner.record_route("everon", "ai_war_everon", route, event)
+        if opening_current and report_current:
+            director_live = None if _director.mode == "off" else bool(dw_scope and opted_in)
+            side_status = _readiness_side_context(side)
+            if result.runtime_live:
+                _opening.set_readiness_context(starter=starter, side_ops=side_status,
+                                               director_live=director_live, director_leased=director_leased)
+            scope = report if dw_scope else core_map_intel
+            identity = (scope.terrain_id, scope.scenario_id) if scope else None
+            _legacy_readiness = (_LegacyReadiness(*identity, now, starter, side_status, director_live)
+                                 if legacy and identity in OPENING_CONTEXTS else None)
         chat_scope = (session_id, report.session_id if report else None) if current or report is None else None
         operator_batch = _drain_pending_commands(blocked_groups, report_scope=chat_scope) if director_owns and current else empty_response()
 
     if director_owns and not current:
         # Do not let an out-of-order report feed the next Director decision.
-        return _game_command_batch(empty_response())
+        return opening_reply(_game_command_batch(empty_response()))
+
+    def with_side_start(batch: dict) -> dict:
+        # The start taken for this report under the lock. Rules starts can leave on any
+        # reply path, including the one used while the model is disabled.
+        if side_start is not None and report_is_current():
+            batch = {**batch, "side_operation_start": side_start}
+        return batch
 
     def with_content(batch: dict) -> dict:
-        if placeables_enabled and not _resetting and epoch == _session_epoch and pickup_id == _placeables.instance:
+        if not report_is_current():
+            return opening_reply(_game_command_batch(empty_response()))
+        if placeables_enabled and pickup_id == _placeables.instance:
             batch = {**batch, "placeables_v1": True}
-        if not _resetting and epoch == _session_epoch and _dynamic_world.is_current_report(report):
+        if _dynamic_world.is_current_report(report):
             orders = _intel_orders.take(report, blocked_groups)
             if orders:
                 batch = {**batch, "commands": [*batch["commands"], *orders]}
@@ -9032,7 +9638,7 @@ async def game_master(request: Request):
                 batch = {**batch, "dynamic_world_sync": content_sync}
             if director_sync is not None:
                 batch = {**batch, "director_sync": director_sync}
-        return batch
+        return opening_reply(batch, result)
 
     if tactical_intel is None:
         tactical_intel = _capture_match_intel(game_state)
@@ -9069,10 +9675,12 @@ async def game_master(request: Request):
         _campaign_state.update_from_sitrep(game_state)
         # The bundled game client receives operator commands in its SITREP
         # reply. Other game clients can use the dedicated polling endpoint.
-        return with_content(_game_command_batch(await _take_pending_commands(epoch, report_scope=chat_scope)))
+        return with_content(with_side_start(
+            _game_command_batch(await _take_pending_commands(epoch, report_scope=chat_scope, report_order=order))))
     if delivery is None:
         log.info("No players connected — skipping LLM cycle (saving tokens)")
-        return with_content(_game_command_batch(await _take_pending_commands(epoch, report_scope=chat_scope)))
+        return with_content(with_side_start(
+            _game_command_batch(await _take_pending_commands(epoch, report_scope=chat_scope, report_order=order))))
 
     compact_sitrep = _build_compact_sitrep(game_state)
 
@@ -9124,8 +9732,8 @@ async def game_master(request: Request):
         )
 
     async with _state_lock:
-        if _resetting or epoch != _session_epoch or _command_deliveries.get(session_id) is not delivery:
-            return _game_command_batch(empty_response())
+        if not report_is_current() or _command_deliveries.get(session_id) is not delivery:
+            return opening_reply(_game_command_batch(empty_response()))
         ready = _take_ready_batch(delivery, "sitrep")
         manual = _drain_pending_commands(report_scope=chat_scope)
     reply = _game_command_batch(ready or empty_response())
@@ -9137,9 +9745,7 @@ async def game_master(request: Request):
         reply["time_override"] = manual["time_override"]
     if delivery.client_id is not None:
         reply["command_pickup_v1"] = True
-    if side_start is not None:
-        reply["side_operation_start"] = side_start
-    return with_content(reply)
+    return with_content(with_side_start(reply))
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -9151,6 +9757,17 @@ async def liveness():
 async def health():
     up = time.time() - stats["start_time"]
     mem_msgs = sum(len(h.messages) for h in _session_histories.values())
+    director_live = _director.view()["live"] is not None
+    opening_health = _opening.health()
+    if _legacy_readiness is not None:
+        profile = _legacy_readiness.profile(opening_health["mode"])
+        atlas = profile.check("atlas")
+        opening_health.update(state=profile.state, atlas="ok" if atlas and atlas.state == "ok" else "missing")
+    starter = _starter.status()
+    if opening_health["mode"] not in {"maintain", "full"} or not _starter_enabled:
+        starter = dict(state="off", site="", age_s=-1, ops_used=0)
+    elif _starter_seen_at is None or time.monotonic() - _starter_seen_at >= LIVE_SECONDS:
+        starter = dict(state="unsupported", site="", age_s=-1, ops_used=0)
     r = {
         "status": "ok", "uptime_seconds": round(up, 1),
         "history_size": len(game_history), "llm_provider": LLM_PROVIDER,
@@ -9180,6 +9797,12 @@ async def health():
             "total_playtime_hours": round(_campaign_state.total_play_time_seconds / 3600, 1),
         },
         "operation": _operation_managers[_active_session].to_dict() if _active_session in _operation_managers else None,
+        "director": _director_status({"mode": _director.mode, "live": director_live,
+                                     "connection": "live" if director_live else "stale" if _director_seen_scope else "none"}),
+        "opening": _opening_status(opening_health),
+        "starter": _starter_status(starter),
+        # Why a Core side operation is or is not starting. No player or operation identifiers.
+        "side_operations": {**_side_operations.status(), "model": _side_model_status()},
         **stats,
     }
     return r
@@ -9274,6 +9897,7 @@ async def reset():
 
 
 async def _clear_session_state():
+    global _opening_world, _opening_base_owners, _director_seen_scope, _starter_seen_at, _legacy_readiness
     # Save battle summaries before clearing
     for sid, bp in _battle_plans.items():
         if bp.turn_count > 0:
@@ -9292,6 +9916,11 @@ async def _clear_session_state():
         _intel_orders.reset()
         _placeables.clear()
         _director.reset()
+        _opening.reset()
+        _starter.reset()
+        _legacy_draw.reset()
+        _opening_world = _opening_base_owners = _director_seen_scope = _starter_seen_at = None
+        _legacy_readiness = None
     _session_histories.clear()
     _session_access_times.clear()
     _battle_plans.clear()
@@ -9302,6 +9931,8 @@ async def _clear_session_state():
     _session_stats.clear()
     _generated_summaries.clear()
     global _consecutive_failures, _circuit_open_until, _last_known_player_count
+    global _side_model_failures, _side_model_retry_at
+    _side_model_failures, _side_model_retry_at = 0, 0.0
     _consecutive_failures = 0
     _circuit_open_until = 0.0
     _last_known_player_count = 0
@@ -9408,9 +10039,10 @@ def _game_command_batch(batch: dict) -> dict:
     return {key: batch[key] for key in ("commands", "narrative_broadcast", "weather_command", "time_override")}
 
 
-async def _take_pending_commands(epoch: int | None = None, *, report_scope=None) -> dict:
+async def _take_pending_commands(epoch: int | None = None, *, report_scope=None, report_order: int | None = None) -> dict:
     async with _state_lock:
-        if _resetting or (epoch is not None and epoch != _session_epoch) or not pending_manual_commands:
+        if (_resetting or (epoch is not None and epoch != _session_epoch) or not pending_manual_commands
+                or (report_order is not None and report_order != _current_report_order)):
             return empty_response()
         return _drain_pending_commands(_director.block_manual(_pending_manual_groups()), report_scope=report_scope)
 

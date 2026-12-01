@@ -1,0 +1,54 @@
+/* Readiness pane and the opening map layer. Scoped by the opening- class prefix and #opening-layer. */
+.opening-pane h3 { margin-top: 4px; }
+.opening-pane .opening-runtime, .opening-pane .opening-card, .opening-pane .opening-check { overflow-wrap: anywhere; }
+.opening-pane .opening-controls select, .opening-pane .opening-controls input { width: 100%; min-width: 0; }
+.opening-pill { max-width: 100%; white-space: normal; text-align: right; overflow-wrap: anywhere; }
+.opening-pill[data-state="off"] { background: var(--surface); border-color: var(--border-strong); color: var(--muted); }
+.opening-pill[data-state="unsupported"], .opening-pill[data-state="old-peer"] { background: var(--surface); border-color: var(--border); color: var(--dim); }
+.opening-pill[data-state="no-runtime"] { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber); }
+.opening-operation[data-state="queued"], .opening-operation[data-state="sent"], .opening-operation[data-state="stale"] { color: var(--amber); }
+.opening-operation[data-state="applied"] { color: var(--green); }
+.opening-operation[data-state="rejected"] { color: var(--red); }
+.opening-profile-state[data-state="ready"] { border-color: var(--green-border); background: var(--green-bg); color: var(--green); }
+.opening-profile-state[data-state="preparing"], .opening-profile-state[data-state="stale"] { border-color: var(--amber-border); background: var(--amber-bg); color: var(--amber); }
+.opening-profile-state[data-state="degraded"] { border-color: var(--red-border); background: var(--red-bg); color: var(--red); }
+.opening-check-state[data-state="ok"] { color: var(--green); }
+.opening-check-state[data-state="pending"] { color: var(--amber); }
+.opening-check-state[data-state="degraded"], .opening-check-state[data-state="failed"] { color: var(--red); }
+.opening-check-state[data-state="unsupported"] { color: var(--dim); }
+.opening-pane .opening-posts { max-height: 420px; }
+.opening-posts .opening-card { border-left: 3px solid var(--border); padding-left: 8px; }
+.opening-posts .opening-card[data-status="ready"] { border-left-color: var(--green); }
+.opening-posts .opening-card[data-status="degraded"], .opening-posts .opening-card[data-status="fault"] { border-left-color: var(--red); }
+.opening-posts .opening-card[data-status="pending"] { border-left-color: var(--amber); }
+.opening-posts .opening-card[data-status="observed"] { border-left-color: var(--player); }
+.opening-posts .opening-card[data-status="played"], .opening-posts .opening-card[data-status="withdrawn"] { border-left-color: var(--dim); }
+.opening-row-state[data-status="ready"] { color: var(--green); }
+.opening-row-state[data-status="degraded"], .opening-row-state[data-status="fault"] { color: var(--red); }
+.opening-row-state[data-status="pending"] { color: var(--amber); }
+.opening-row-state[data-status="observed"] { color: var(--player); }
+.opening-card .actions { margin-top: 6px; }
+.opening-dossier { margin-top: 6px; font-size: .78rem; }
+.opening-dossier summary { cursor: pointer; color: var(--player); }
+.opening-dossier-list { list-style: none; margin: 2px 0 6px; padding: 0; display: grid; gap: 3px; }
+.opening-budget .opening-sub-row { padding-left: 14px; font-weight: 400; }
+.opening-learning-list li { overflow-wrap: anywhere; }
+.opening-learning-list .actions, .opening-learning-list button { margin-top: 4px; }
+.opening-notice { color: var(--amber); }
+#opening-layer[data-stale="true"] { opacity: .5; }
+#opening-layer .opening-map-post { fill: #121a14; stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+#opening-layer .opening-map-guard { fill: none; stroke-width: 1; stroke-opacity: .55; vector-effect: non-scaling-stroke; }
+#opening-layer .ready { stroke: var(--green); }
+#opening-layer .degraded, #opening-layer .fault { stroke: var(--red); }
+#opening-layer .pending { stroke: var(--amber); stroke-dasharray: 3 2; }
+#opening-layer .observed { stroke: var(--player); }
+#opening-layer .played { stroke: var(--dim); }
+#opening-layer .opening-map-tombstone { fill: var(--dim); fill-opacity: .08; stroke: var(--dim); stroke-dasharray: 2 3; stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+#opening-layer .opening-map-zone { fill: #f0abfc; fill-opacity: .07; stroke: #f0abfc; stroke-dasharray: 5 3; stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+#opening-layer .opening-map-zone.no_vehicle { stroke-dasharray: 1 3; }
+#opening-layer .opening-map-start { fill: none; stroke: #7dd3fc; stroke-opacity: .7; stroke-dasharray: 8 4; stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+#opening-layer .opening-map-starter { fill: #fde68a; fill-opacity: .12; stroke: #fde68a; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+#opening-layer .opening-map-label { fill: var(--text); stroke: #0a1410; stroke-width: 3; vector-effect: non-scaling-stroke; paint-order: stroke; text-anchor: middle; }
+@media (max-width: 860px) {
+  .opening-pane .opening-card button, .opening-pane .opening-learning-list button, .opening-pane .opening-controls button { min-height: 44px; }
+}

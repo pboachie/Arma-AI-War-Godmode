@@ -1,8 +1,10 @@
 """Scoped admin map orders for reported Core-owned infantry groups."""
 
+import math
 import re
 import time
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -17,6 +19,29 @@ ORDER_TYPES = ("move", "defend", "patrol")
 MAX_QUEUED = 12
 DISPATCH_PER_REPORT = 4
 MAX_NATIVE_AI_TRACKS = 64
+# A native track this close to a living keeper post is the post itself seen by the
+# tracker, not native strength (DESIGN.md 11.1 risk 11).
+EXCLUDE_RADIUS_M = 60.0
+MAX_EXCLUDE_POINTS = 256
+
+
+def _exclusion(points: Iterable | None) -> tuple[tuple[float, float], ...]:
+    """Finite (x, z) pairs from ``points``; malformed entries are skipped."""
+    out = []
+    for point in points or ():
+        if len(out) >= MAX_EXCLUDE_POINTS:
+            break
+        if not isinstance(point, (tuple, list)) or len(point) != 2:
+            continue
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in point):
+            continue
+        try:
+            x, z = map(float, point)
+        except OverflowError:
+            continue
+        if math.isfinite(x) and math.isfinite(z):
+            out.append((x, z))
+    return tuple(out)
 
 
 class NativeAITrack(BaseModel):
@@ -102,18 +127,25 @@ class IntelOrders:
                 row["state"] = "stale"
 
     @staticmethod
-    def _bounded_tracks(terrain: str, tracks: list[NativeAITrack]) -> list[dict]:
+    def _bounded_tracks(terrain: str, tracks: list[NativeAITrack],
+                        exclude: tuple[tuple[float, float], ...] = ()) -> list[dict]:
         min_x, min_z, max_x, max_z = TERRAINS[terrain].extent
         bounded = {}
         for track in tracks:
             x, _, z = track.position
-            if min_x <= x <= max_x and min_z <= z <= max_z and (x != 0 or z != 0):
-                bounded.setdefault(track.track_id, track.model_dump())
+            if not (min_x <= x <= max_x and min_z <= z <= max_z) or (x == 0 and z == 0):
+                continue
+            if any(math.hypot(x - px, z - pz) <= EXCLUDE_RADIUS_M for px, pz in exclude):
+                continue
+            bounded.setdefault(track.track_id, track.model_dump())
         return list(bounded.values())
 
     def observe(self, report: DynamicWorldReport | None, state: dict,
                 native_ai_tracks: list[NativeAITrack] | None = None, *,
-                core_map_intel: CoreMapIntel | None = None):
+                core_map_intel: CoreMapIntel | None = None, exclude_points: Iterable = ()):
+        """``exclude_points`` are the living keeper posts as (x, z): native tracks within
+        ``EXCLUDE_RADIUS_M`` of one are dropped before they are served."""
+        exclude = _exclusion(exclude_points)
         previous_scope = self._scope(self._recent())
         self._report = report if report and report.calibrated else None
         self._groups = set()
@@ -135,14 +167,15 @@ class IntelOrders:
                 self._last_native_session = ident
                 self._native_live = core_map_intel.map_scope()
                 self._native_seen = self._clock()
-                self._native_ai_tracks = self._bounded_tracks(core_map_intel.terrain_id, core_map_intel.tracks)
+                self._native_ai_tracks = self._bounded_tracks(core_map_intel.terrain_id, core_map_intel.tracks,
+                                                              exclude)
             return
         if self._last_native_session:
             self._retired_native_sessions.append(self._last_native_session)
             self._last_native_session = None
         self._seen = self._clock()
         if native_ai_tracks is not None:
-            self._native_ai_tracks = self._bounded_tracks(self._report.terrain_id, native_ai_tracks)
+            self._native_ai_tracks = self._bounded_tracks(self._report.terrain_id, native_ai_tracks, exclude)
         # The two sets come from Core's SquadManager. On Conflict, VehicleManager
         # entries are appended to enemy_units with unit_type=vehicle, not squads.
         for unit in state.get("friendly_units", []) + state.get("enemy_units", []):

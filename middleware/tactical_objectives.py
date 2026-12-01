@@ -20,6 +20,11 @@ Each objective has:
   - Auto-completion when tactical conditions are met
   - Auto-failure on 10 min timeout or player death
   - Max 2 active objectives at once
+
+Place names come from the terrain atlas of the reporting terrain (the game's own map
+labels, ``terrain_atlas.load_atlas(terrain).named_locations()``). The caller passes the
+terrain as ``terrain_id``, or the game state carries it under ``"terrain_id"``. Without a
+known terrain no place name is produced: text falls back to a grid reference.
 """
 
 import math
@@ -27,6 +32,9 @@ import random
 import time
 import logging
 from typing import Optional
+
+import terrain_atlas
+from terrain_maps import TERRAINS
 
 log = logging.getLogger("gm.tactical_objectives")
 
@@ -39,18 +47,10 @@ _OBJECTIVE_CLEAR_RADIUS: float = 80.0    # meters — area considered "cleared"
 
 # ── State ──
 _active_objectives: list[dict] = []
-_last_objective_time: float = 0.0
+_last_objective_time: dict[str | None, float] = {}
 _last_intel_time: float = 0.0
 
-# Everon named locations for narrative flavor (x, z, name)
-_NAMED_LOCATIONS = [
-    (3200, 3800, "Morton"),     (5500, 6600, "Montignac"),
-    (1900, 8200, "Levie"),      (7200, 4500, "Chotain"),
-    (4800, 2100, "Gravette"),   (6400, 8100, "Durras"),
-    (2500, 5500, "Regina"),     (8100, 6200, "Laruns"),
-    (3800, 7400, "Lamentin"),   (6800, 2800, "Tyrone"),
-    (1200, 3200, "Le Port"),    (9200, 5000, "Arland"),
-]
+_NAME_RADIUS_M: float = 600.0           # a point is "near" a place within this distance
 
 
 # ═══════════════════════════════════════════════════════════
@@ -64,14 +64,48 @@ def _is_valid_pos(pos) -> bool:
     return not (abs(float(pos[0])) < 1 and abs(float(pos[2])) < 1)
 
 
-def _nearest_location_name(x: float, z: float) -> str:
-    """Return the name of the closest named location, or a grid reference."""
-    best_dist, best_name = float("inf"), ""
-    for lx, lz, name in _NAMED_LOCATIONS:
-        d = math.hypot(x - lx, z - lz)
-        if d < best_dist:
-            best_dist, best_name = d, name
-    return best_name if best_dist < 600 else f"grid {x:.0f},{z:.0f}"
+def _terrain_key(terrain_id) -> str | None:
+    """The terrain id when the middleware knows that terrain, else None."""
+    if not isinstance(terrain_id, str):
+        return None
+    key = terrain_id.strip().lower()
+    return key if key in TERRAINS else None
+
+
+def _state_terrain(game_state: Optional[dict], terrain_id: Optional[str]) -> Optional[str]:
+    if terrain_id is not None:
+        return terrain_id
+    return game_state.get("terrain_id") if isinstance(game_state, dict) else None
+
+
+def _display_name(name: str) -> str:
+    """The game writes hill and valley labels in capitals; narrative text uses title case."""
+    if not name.isupper():
+        return name
+    return " ".join(word[:1] + word[1:].lower() for word in name.split())
+
+
+def _nearest_location_name(x: float, z: float, terrain_id: Optional[str] = None) -> str:
+    """The name of the closest map location of the terrain within 600 m, or a grid reference.
+
+    Names are the game's map labels from the terrain atlas. An unknown or missing terrain,
+    a terrain without an atlas, or a point outside the terrain gives no place name.
+    """
+    grid = f"grid {x:.0f},{z:.0f}"
+    key = _terrain_key(terrain_id)
+    if key is None or not (math.isfinite(x) and math.isfinite(z)):
+        return grid
+    atlas = terrain_atlas.load_atlas(key)
+    if atlas is None:
+        return grid
+    min_x, min_z, max_x, max_z = atlas.bounds
+    if not (min_x <= x <= max_x and min_z <= z <= max_z):
+        return grid
+    best = min(((math.hypot(x - loc.x, z - loc.z), loc.id, loc.name) for loc in atlas.named_locations()),
+               default=None)
+    if best is None or best[0] >= _NAME_RADIUS_M:
+        return grid
+    return _display_name(best[2])
 
 
 def _enemy_cluster_center(enemies: list, radius: float = 200.0) -> list:
@@ -207,7 +241,8 @@ def _check_objective_completion(obj: dict, game_state: dict, now: float) -> str:
 # Objective selection logic
 # ═══════════════════════════════════════════════════════════
 
-def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[dict]:
+def _pick_tactical_objective(game_state: dict, existing_types: set,
+                             terrain_id: Optional[str] = None) -> Optional[dict]:
     """Analyze the game state and select the most appropriate objective.
     Returns an objective dict or None if no good objective is available."""
     enemies = game_state.get("enemy_units", [])
@@ -228,7 +263,7 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
             if cnt >= 3:
                 dist_to_player = math.hypot(cx - px, cz - pz)
                 if 200 < dist_to_player < 1500:
-                    loc = _nearest_location_name(cx, cz)
+                    loc = _nearest_location_name(cx, cz, terrain_id)
                     candidates.append((10 + cnt, {
                         "type": "secure_village",
                         "name": f"Secure {loc}",
@@ -247,7 +282,7 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
                     vx, vz = float(vp[0]), float(vp[2])
                     dist = math.hypot(vx - px, vz - pz)
                     if 150 < dist < 2000:
-                        loc = _nearest_location_name(vx, vz)
+                        loc = _nearest_location_name(vx, vz, terrain_id)
                         candidates.append((15, {
                             "type": "destroy_convoy",
                             "name": f"Destroy Enemy Convoy near {loc}",
@@ -269,7 +304,7 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
                 if dist < 600:
                     directions.add(_bearing_word(ex - px, ez - pz))
         if len(directions) >= 3:
-            loc = _nearest_location_name(px, pz)
+            loc = _nearest_location_name(px, pz, terrain_id)
             candidates.append((20, {
                 "type": "hold_the_line",
                 "name": f"Hold the Line at {loc}",
@@ -287,7 +322,7 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
                 threats = _enemies_near(enemies, gx, gz, 200)
                 dist_to_player = math.hypot(gx - px, gz - pz)
                 if threats >= 2 and 100 < dist_to_player < 1200:
-                    loc = _nearest_location_name(gx, gz)
+                    loc = _nearest_location_name(gx, gz, terrain_id)
                     candidates.append((18, {
                         "type": "rescue_operation",
                         "name": f"Rescue Friendlies near {loc}",
@@ -304,7 +339,7 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
         angle_offset = random.uniform(-30, 30)
         tx = px + math.sin(math.radians(heading + angle_offset)) * rdist
         tz = pz + math.cos(math.radians(heading + angle_offset)) * rdist
-        loc = _nearest_location_name(tx, tz)
+        loc = _nearest_location_name(tx, tz, terrain_id)
         candidates.append((5, {
             "type": "recon_sector",
             "name": f"Recon {loc}",
@@ -324,7 +359,7 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
             hx, hz = float(hp[0]), float(hp[2])
             dist = math.hypot(hx - px, hz - pz)
             if 200 < dist < 2000:
-                loc = _nearest_location_name(hx, hz)
+                loc = _nearest_location_name(hx, hz, terrain_id)
                 uid = hvt.get("unit_id", "")
                 unit_desc = "enemy officer"
                 for tag, label in [("mg", "enemy MG team leader"),
@@ -354,14 +389,14 @@ def _pick_tactical_objective(game_state: dict, existing_types: set) -> Optional[
 # Main objective generator (replaces _generate_dynamic_objectives)
 # ═══════════════════════════════════════════════════════════
 
-def generate_tactical_objectives(batch: dict, game_state: Optional[dict]) -> dict:
+def generate_tactical_objectives(batch: dict, game_state: Optional[dict], *,
+                                 terrain_id: Optional[str] = None) -> dict:
     """Create meaningful, narrative-driven objectives based on tactical situation.
 
     Tracks active objectives and auto-completes/fails them when conditions are met.
     Max 2 active objectives, 2 min cooldown between new ones, 10 min timeout.
+    ``terrain_id`` (or ``game_state["terrain_id"]``) selects the map labels used in names.
     """
-    global _last_objective_time
-
     now = time.time()
     commands = batch.get("commands", [])
 
@@ -369,9 +404,14 @@ def generate_tactical_objectives(batch: dict, game_state: Optional[dict]) -> dic
         batch["commands"] = commands
         return batch
 
-    # ── Phase 1: Check active objectives for completion / failure ──
+    terrain = _terrain_key(_state_terrain(game_state, terrain_id))
+    # Do not complete or fail an objective using another terrain's units or label.
     remaining = []
     for obj in _active_objectives:
+        if obj["terrain_id"] != terrain:
+            if now - obj["created_at"] < _OBJECTIVE_TIMEOUT_S:
+                remaining.append(obj)
+            continue
         status = _check_objective_completion(obj, game_state, now)
         if status == "complete":
             commands.append({
@@ -405,13 +445,14 @@ def generate_tactical_objectives(batch: dict, game_state: Optional[dict]) -> dic
     _active_objectives.extend(remaining)
 
     # ── Phase 2: Create new objective if slots available ──
-    if (len(_active_objectives) >= _MAX_ACTIVE_OBJECTIVES
-            or now - _last_objective_time < _OBJECTIVE_COOLDOWN_S):
+    same_terrain = [o for o in remaining if o["terrain_id"] == terrain]
+    if (len(same_terrain) >= _MAX_ACTIVE_OBJECTIVES
+            or now - _last_objective_time.get(terrain, 0.0) < _OBJECTIVE_COOLDOWN_S):
         batch["commands"] = commands
         return batch
 
-    existing_types = {o["type"] for o in _active_objectives}
-    new_obj = _pick_tactical_objective(game_state, existing_types)
+    existing_types = {o["type"] for o in same_terrain}
+    new_obj = _pick_tactical_objective(game_state, existing_types, terrain)
     if not new_obj:
         batch["commands"] = commands
         return batch
@@ -431,6 +472,7 @@ def generate_tactical_objectives(batch: dict, game_state: Optional[dict]) -> dic
 
     _active_objectives.append({
         "id": obj_id,
+        "terrain_id": terrain,
         "name": new_obj["name"],
         "type": new_obj["type"],
         "position": (tx, tz),
@@ -439,7 +481,7 @@ def generate_tactical_objectives(batch: dict, game_state: Optional[dict]) -> dic
         "completion_condition": new_obj.get("completion_condition", ""),
         "target_unit_id": new_obj.get("target_unit_id", ""),
     })
-    _last_objective_time = now
+    _last_objective_time[terrain] = now
     log.info("Tactical objective: %s [%s] at %.0f,%.0f — %s",
              obj_id, new_obj["name"], tx, tz, new_obj.get("completion_condition", ""))
 
@@ -483,7 +525,8 @@ _INTEL_TEMPLATES = {
 }
 
 
-def inject_tactical_intel(batch: dict, game_state: Optional[dict]) -> dict:
+def inject_tactical_intel(batch: dict, game_state: Optional[dict], *,
+                          terrain_id: Optional[str] = None) -> dict:
     """Inject radio_message commands with tactical intel based on the game state.
 
     Provides situational awareness to the player about nearby threats and friendlies.
@@ -493,6 +536,7 @@ def inject_tactical_intel(batch: dict, game_state: Optional[dict]) -> dict:
 
     now = time.time()
     commands = batch.get("commands", [])
+    terrain_id = _state_terrain(game_state, terrain_id)
 
     if not game_state or now - _last_intel_time < _INTEL_COOLDOWN_S:
         batch["commands"] = commands
@@ -557,7 +601,7 @@ def inject_tactical_intel(batch: dict, game_state: Optional[dict]) -> dict:
                     sx, sz = float(parts[0]), float(parts[-1])
                     dist = math.hypot(sx - px, sz - pz)
                     if 150 < dist < 1000:
-                        loc = _nearest_location_name(sx, sz)
+                        loc = _nearest_location_name(sx, sz, terrain_id)
                         tpl = random.choice(_INTEL_TEMPLATES["spawn_alert"])
                         intel_messages.append((dist * 0.8, tpl.format(location=loc)))
                 except (ValueError, IndexError):

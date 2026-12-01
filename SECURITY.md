@@ -8,11 +8,21 @@ If you add a dedicated server, expose only the intended gameplay UDP port and, i
 
 ## Keep credentials separate
 
-- `GODMODE_API_KEY` is for operators and the dashboard. `GODMODE_GAME_API_KEY` is for `POST /api/game-master` and `GET /api/pending-commands`. Send either as `X-API-Key` only for its intended routes. Do not put keys in URLs.
+- `GODMODE_API_KEY` is for operators and the dashboard, including the direct and per-game Readiness routes. `GODMODE_GAME_API_KEY` is for the five game routes below. Send either as `X-API-Key` only for its intended routes. Do not put keys in URLs.
 - Keep `middleware/.env` readable only by its deployment account. Give the game server only the game key in its local `$profile:godmode_api_key.txt`, readable only by the game service account. Never put a key in game source, addon assets, a Workshop upload, or the client.
 - Keep provider credentials in the middleware environment and dedicated-server passwords in private game configuration. Use distinct passwords and keys. Treat backups, generated configs, Docker environment inspection, and unredacted logs as private.
 - Use code and addons from reviewed sources. When you enable a hosted LLM provider, the service can send in-game data to that provider. Review provider data handling and usage before enabling it.
 - Raw replay recording is off by default. Treat any opt-in recordings and the state volume as private game data. [Replay retention](docs/OPERATIONS.md#record-a-replay-for-troubleshooting)
+
+| Game route | Intended use |
+| --- | --- |
+| `POST /api/game-master` | Full game report and reply. |
+| `GET /api/pending-commands` | Legacy command polling. |
+| `GET /api/game-master/ready` | Negotiated short command pickup. |
+| `POST /api/game-master/placeables` | Assets catalog and placement receipts. |
+| `POST /api/game-master/sites` | Negotiated census and probe verdicts for the paired game session. This route has a 64 KiB body cap and its own eight-request-per-second rate bucket. |
+
+The game key does not grant access to management or fleet routes. The fleet hub uses server-side admin credentials for its allowlisted per-game requests. Keep readiness views, profiles, census data, and private scenario inputs out of public logs and support posts. [Readiness route scopes](docs/OPENING_PROTOCOL.md#dashboard-api)
 
 If a credential leaks, revoke or rotate it. Removing it from a file or commit does not invalidate it. [Incident response and credential rotation](docs/OPERATIONS.md#respond-to-a-suspected-exposure)
 

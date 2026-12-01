@@ -1,8 +1,10 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {test} = require("node:test");
-const {readDirector, directorView, directorAction, directorMapItems} = require("../middleware/dashboard-director.js");
+const {mount, readDirector, directorView, directorStatus, directorAction, directorMapItems} = require("../middleware/dashboard-director.js");
 
 const scope = {session_id: "arland.101", terrain_id: "arland", calibrated: true};
 const report = {
@@ -173,4 +175,174 @@ test("overlays only project valid public centers and matching visible objective 
   });
   assert.deepEqual(directorMapItems(view({age: 75}), content, arland), {sectors: [], progress: []});
   assert.deepEqual(directorMapItems(current, {...content, live: {...content.live, session_id: "prev-match"}}, arland).progress, []);
+});
+
+// Truthful status (acceptance item 5): the pill says what the Director is doing, not only its setting.
+const notLive = name => ({text: "Set to " + name + " · no live Director", state: "stale"});
+const unavailable = {text: "Mode unavailable", state: "waiting"};
+
+test("the pill derives from a live Director runtime, not from the saved mode", () => {
+  const live = mode => view({}, {...report, mode});
+  const unnegotiated = mode => view({}, {...report, mode, live: null});
+  assert.deepEqual(directorStatus(live("auto")), {text: "Auto · live", state: "live"});
+  assert.deepEqual(directorStatus(live("assist")), {text: "Assist · live", state: "live"});
+  assert.deepEqual(directorStatus(live("observe")), {text: "Observe · live", state: "live"});
+  assert.deepEqual(directorStatus(unnegotiated("auto")), notLive("Auto"));
+  assert.deepEqual(directorStatus(unnegotiated("assist")), notLive("Assist"));
+  assert.deepEqual(directorStatus(unnegotiated("observe")), notLive("Observe"));
+  assert.deepEqual(directorStatus(unnegotiated("off")), {text: "Off", state: "off"});
+  assert.deepEqual(directorStatus(live("off")), {text: "Off", state: "off"});
+  // Every state in which no runtime is live for this match keeps the saved mode and says that
+  // nothing acts on it.
+  // An uncalibrated report is one the Director refuses (MatchDirector.can_observe).
+  for (const settings of [{age: null}, {age: 75}, {offline: true}, {scope: {...scope, session_id: "arland.102"}},
+    {scope: {...scope, terrain_id: "everon"}}, {scope: undefined}, {scope: {...scope, calibrated: false}}]) {
+    const current = view(settings, {...report, mode: "auto"});
+    assert.equal(current.live, null);
+    assert.deepEqual(directorStatus(current), notLive("Auto"), current.state);
+  }
+  // A runtime hidden only because another map is selected (or the map is still loading) is still
+  // live for this match: the pill must not say there is no live Director.
+  for (const settings of [{terrain: "everon"}, {terrain: ""}]) {
+    const current = view(settings, {...report, mode: "auto"});
+    assert.equal(current.state, "terrain-mismatch");
+    assert.equal(current.live, null);
+    assert.deepEqual(directorStatus(current), {text: "Auto · live", state: "live"}, current.state);
+    assert.deepEqual(directorStatus({...current, mode: "off"}), {text: "Off", state: "off"});
+  }
+  // A list is not a runtime header.
+  assert.deepEqual(directorStatus({mode: "auto", live: []}), notLive("Auto"));
+  assert.deepEqual(directorStatus(view({fetchedAge: 75})), unavailable);
+  assert.deepEqual(directorStatus(view({}, null)), unavailable);
+  for (const bad of [null, undefined, {}, {mode: "constructor"}, {mode: ["auto"]}, {mode: "toString", live: true}]) {
+    assert.deepEqual(directorStatus(bad), unavailable);
+  }
+});
+
+test("the fleet's director scalars read the same way", () => {
+  assert.deepEqual(directorStatus({mode: "auto", live: false, connection: "none"}), notLive("Auto"));
+  assert.deepEqual(directorStatus({mode: "auto", live: false, connection: "stale"}), notLive("Auto"));
+  assert.deepEqual(directorStatus({mode: "auto", live: true, connection: "live"}), {text: "Auto · live", state: "live"});
+  assert.deepEqual(directorStatus({mode: "observe", live: null, connection: null}), notLive("Observe"));
+  assert.deepEqual(directorStatus({mode: "auto", live: "yes"}), notLive("Auto"));
+  assert.deepEqual(directorStatus({mode: "off", live: true, connection: "live"}), {text: "Off", state: "off"});
+  assert.deepEqual(directorStatus({mode: null, live: true}), unavailable);
+});
+
+// A mounted panel with only what the module touches. IDs come from the real fragment.
+const fragment = fs.readFileSync(path.join(__dirname, "..", "middleware", "dashboard-director.html"), "utf8");
+class Element {
+  constructor(tag, id = "") {
+    Object.assign(this, {tag, id, value: "", checked: false, disabled: false, hidden: false, textContent: "",
+      className: "", dataset: {}, attributes: {}, children: [], listeners: {}});
+  }
+  get options() { return this.children; }
+  get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  append(...nodes) { this.children.push(...nodes); }
+  prepend(...nodes) { this.children.unshift(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  addEventListener(type, listener) { this.listeners[type] = listener; }
+  querySelectorAll() { return []; }
+  focus() {}
+}
+
+async function panel(context, served) {
+  const ids = new Map([...fragment.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], new Element("div", match[1])]));
+  for (const id of ["show-director", "director-layer", "tab-director"]) ids.set(id, new Element("div", id));
+  const saved = {document: globalThis.document, Option: globalThis.Option};
+  globalThis.document = {activeElement: null, getElementById: id => ids.get(id) || null};
+  globalThis.Option = class { constructor(text, value) { Object.assign(this, {text, value}); } };
+  const node = (tag, text = "", className = "") => Object.assign(new Element(tag), {textContent: text, className});
+  const state = {gameId: "game", gameName: "Game", configured: true, visible: true, ready: true, span: 12800,
+    metersPerPixel: 10, age: 5, offline: false, ...context};
+  try {
+    const api = mount({
+      getState: () => ({...state}),
+      request: name => Promise.resolve(name === "director" ? served : null),
+      scheduleDraw() {}, showStatus() {}, node, svgNode: node,
+    });
+    try {
+      await api.refresh();
+      const el = id => ids.get(id);
+      const pill = el("director-current-mode");
+      return {pill: {textContent: pill.textContent, dataset: {...pill.dataset}}, context: el("director-context").textContent,
+        help: el("director-mode-help").textContent, liveHidden: el("director-live").hidden,
+        pauseDisabled: el("director-pause").disabled};
+    } finally {
+      api.reset();   // clears the staleness timer
+    }
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+}
+
+// What GET /api/dashboard/director serves for a game with no Director runtime (MatchDirector.view()).
+const servedWithoutRuntime = {mode: "auto", live: null, sectors: [], proposals: [], groups: [], log: [], objectives: []};
+const nativeNote = "The Match Director does not run in this scenario. Opening readiness is handled by the Core runtime; see Readiness.";
+const autoHelp = "Queues eligible decisions within the game budget and pacing rules.";
+const caveat = " It has an effect only while a compatible match is connected.";
+
+test("Everon and Relay Rush snapshots read Set to Auto with no live Director", async () => {
+  for (const [gameId, session] of [["everon", "core_0b6f9a3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"],
+    ["relay-rush", "core_7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f"]]) {
+    const shown = await panel({gameId, terrainId: "everon", scope: undefined,
+      nativeScope: {session_id: session, terrain_id: "everon", calibrated: true}}, servedWithoutRuntime);
+    assert.equal(shown.pill.textContent, "Set to Auto · no live Director", gameId);
+    assert.equal(shown.pill.dataset.state, "stale", gameId);
+    assert.equal(shown.context, nativeNote);
+    assert.equal(shown.help, autoHelp + caveat);
+    assert.equal(shown.liveHidden, true);
+    assert.equal(shown.pauseDisabled, false);   // the mode can still be changed without a runtime
+  }
+});
+
+test("Arland with a live Director runtime reads Auto live", async () => {
+  const shown = await panel({gameId: "arland", gameName: "Arland", terrainId: "arland", span: 4096, scope},
+    {...report, mode: "auto"});
+  assert.equal(shown.pill.textContent, "Auto · live");
+  assert.equal(shown.pill.dataset.state, "live");
+  assert.equal(shown.context, "Arland · Conflict · SITREP 5s ago");
+  assert.equal(shown.help, autoHelp);
+  assert.equal(shown.liveHidden, false);
+});
+
+test("Arland's live Director stays live on the pill while another map is selected or loading", async () => {
+  for (const terrainId of ["everon", ""]) {
+    const shown = await panel({gameId: "arland", gameName: "Arland", terrainId, span: 12800, scope},
+      {...report, mode: "auto"});
+    assert.equal(shown.pill.textContent, "Auto · live", terrainId);
+    assert.equal(shown.pill.dataset.state, "live", terrainId);
+    assert.equal(shown.context, "Select Arland to see the live report.");
+    assert.equal(shown.help, autoHelp);
+    assert.equal(shown.liveHidden, true);   // the live details stay hidden until the map matches
+  }
+  const uncalibrated = await panel({gameId: "arland", gameName: "Arland", terrainId: "arland", span: 4096,
+    scope: {...scope, calibrated: false}}, {...report, mode: "observe"});
+  // The Director refuses an uncalibrated report, so nothing acts on the mode there.
+  assert.equal(uncalibrated.pill.textContent, "Set to Observe · no live Director");
+  assert.equal(uncalibrated.pill.dataset.state, "stale");
+  assert.equal(uncalibrated.context, "Live reports are hidden because the game terrain bounds do not match.");
+  // A runtime from an earlier match is not live for this one.
+  const previous = await panel({gameId: "arland", gameName: "Arland", terrainId: "arland", span: 4096,
+    scope: {...scope, session_id: "arland.102"}}, {...report, mode: "auto"});
+  assert.equal(previous.pill.textContent, "Set to Auto · no live Director");
+  assert.equal(previous.pill.dataset.state, "stale");
+  assert.equal(previous.help, autoHelp + caveat);
+});
+
+test("a stock match before Dynamic World negotiates keeps the plain note, and Off reads Off", async () => {
+  const waiting = await panel({gameId: "arland", terrainId: "arland", span: 4096, scope: undefined}, servedWithoutRuntime);
+  assert.equal(waiting.pill.textContent, "Set to Auto · no live Director");
+  assert.equal(waiting.pill.dataset.state, "stale");
+  assert.equal(waiting.context, "No live match has negotiated the Director.");
+  const off = await panel({gameId: "everon", terrainId: "everon",
+    nativeScope: {session_id: "core_0b6f9a3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", terrain_id: "everon", calibrated: true}},
+  {...servedWithoutRuntime, mode: "off"});
+  assert.equal(off.pill.textContent, "Off");
+  assert.equal(off.pill.dataset.state, "off");
+  assert.equal(off.help, "The Director makes no new decisions.");
+  const missing = await panel({gameId: "everon", terrainId: "everon"}, null);
+  assert.equal(missing.pill.textContent, "Mode unavailable");
+  assert.equal(missing.pill.dataset.state, "waiting");
 });

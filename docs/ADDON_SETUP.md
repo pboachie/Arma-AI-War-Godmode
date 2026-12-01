@@ -1,14 +1,16 @@
 # Connect AI War to middleware
 
-The examples pin AI War Core 1.0.11. Pair it with middleware v3.0.9 or later for faster ready-command pickup. Core 1.0.6 predates game-key authentication and the server-profile URL override. Do not disable middleware authentication to use the older build. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9)
+The examples below pair Core 1.0.15 with the middleware release that adds the Readiness dashboard. Core 1.0.6 predates game-key authentication and the server-profile URL override. Do not disable middleware authentication to use the older build. [AI War – Core](https://reforger.armaplatform.com/workshop/68EB7BF2F5940DD9) · [Release status](RELEASES.md#opening-readiness-and-core-1015)
 
 ## Pin the Workshop build
+
+Pin the exact Workshop versions below. Check the dedicated-server startup log and the Readiness game echo before enabling keeper actions.
 
 For stock Conflict, leave the default `ARMA_SCENARIO_ID` unchanged and save this as `"$arma_private/workshop-mods.json"` using the paths from the dedicated-server setup guide.
 
 ```json
 [
-  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.11"}
+  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.15"}
 ]
 ```
 
@@ -16,7 +18,7 @@ For the custom Everon scenario, set `ARMA_SCENARIO_ID={A485A1003778460A}Missions
 
 ```json
 [
-  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.11"},
+  {"modId": "68EB7BF2F5940DD9", "name": "AI War - Core", "version": "1.0.15"},
   {"modId": "B161D59D617A4AF5", "name": "AI War - Everon", "version": "1.2.0"}
 ]
 ```
@@ -49,11 +51,24 @@ Use ASCII text with no BOM, quotes, spaces, or extra lines. The URL may include 
 
 For a rented Arma server, use its panel file manager or SFTP if it exposes the directory Enfusion mounts as `$profile:`. With `-profile /path/to/server-data`, this is normally `/path/to/server-data/profile`. The server startup log identifies it as the filesystem named `profile`. If the panel does not expose it, ask your provider where to upload private files. Keep the game key readable only by the server account or authorized panel operators. The addon reads both files at startup, so restart the game server after editing them. [Bohemia server startup parameters](https://community.bistudio.com/wiki/Arma_Reforger:Startup_Parameters)
 
-For remote self-hosting, keep the default VPS port private and have a TLS reverse proxy forward the game route to the middleware. Keep dashboard and admin routes private. The game connection is outbound HTTPS from Arma and does not require opening an additional game-server UDP port.
+For remote self-hosting, keep the default VPS port private and have a TLS reverse proxy forward only the game routes you use. Include `POST /api/game-master/sites` for negotiated readiness. Keep dashboard and admin routes private. The game connection is outbound HTTPS from Arma and does not require opening an additional game-server UDP port. [Game route list](../SECURITY.md#keep-credentials-separate)
+
+### Keep the readiness profile private
+
+Core writes these files in the same server profile after negotiating and applying eligible policy or plans. Back them up with the game profile. Do not hand-copy them into an addon, edit them to force readiness, or include them in a support attachment.
+
+| File | Purpose |
+| --- | --- |
+| `aiwar_keeper.a.json` and `aiwar_keeper.b.json` | Opt-in marker and last applied keeper policy for a subsequent start. |
+| `aiwar_plan_<terrain>_<scenario>_<hq>_<slot>.a.json` and its `.b.json` peer | Stored plan slots for the matching draw, with game-validated positions. |
+| `aiwar_outcomes.a.json` and `aiwar_outcomes.b.json` | Snapshot of unacknowledged outcomes. This candidate can write the files but does not load and resend them in a new world. |
+| `godmode_keeper_off.txt` | Operator-created empty kill file. Keep absent to allow negotiation. Core checks it on load and every 60 seconds, even with middleware down. |
+
+If the profile is not writable, Core reports volatile storage and cannot save the marker, plans, or outcome snapshots to that profile. These game files are separate from `opening_state/` on middleware. [Stand down or roll back](OPERATIONS.md#roll-back)
 
 ## Use your own listener
 
-Both game bridges use the same game-facing contract as the included middleware. Receive `POST /api/game-master` with `Content-Type: application/json` and verify the `X-API-Key` header against the game key in the server profile. The body is an in-game situation report (SITREP) with fields such as `player_count`, `players`, `friendly_units`, `enemy_units`, and `mission_time_seconds`. The report can include scenario-specific fields. Core 1.0.11 may send `?pickup_id=...` on the same route, even when the listener does not support short polling.
+Both game bridges use the same game-facing contract as the included middleware. Receive `POST /api/game-master` with `Content-Type: application/json` and verify the `X-API-Key` header against the game key in the server profile. The body is an in-game situation report (SITREP) with fields such as `player_count`, `players`, `friendly_units`, `enemy_units`, and `mission_time_seconds`. The report can include scenario-specific fields. Core can send `?pickup_id=...` on the same route, even when the listener does not support short polling.
 
 Accept chunked HTTP request bodies. Enfusion can send `Transfer-Encoding: chunked` without a `Content-Length` header. Let your HTTP server decode the body before passing it to your JSON parser.
 
@@ -64,6 +79,8 @@ Return HTTP `200` with a JSON command batch. For a connection test, start with t
 ```
 
 On a private test server with weather/time controls, changing `time_override` to `9.25` sets the game clock to 09:15. Leave `command_pickup_v1` absent unless you support the optional ready route below. Without pickup, return finished commands on a subsequent full report. Reply promptly instead of keeping the game request open while a model thinks.
+
+Leave `core_runtime_v1` absent unless your listener implements the negotiated readiness exchange. It is independent of command pickup and Assets. [Opening wire contract](OPENING_PROTOCOL.md#game-wire-contract)
 
 The included middleware and model-provider credentials are not required for the game to talk to an independent listener. The AI War dashboard is served by the included middleware and will not automatically receive reports addressed to a different listener.
 
@@ -80,8 +97,8 @@ For a third-party listener, return the command in the normal game-facing batch. 
 {
   "commands": [{
     "command_type": "spawn_vehicle",
-    "parameters": "{1234567890ABCDEF}Prefabs/Vehicles/Example Rover.et",
-    "target_position": "4800,0,4200"
+    "parameters": "{GUID}Prefabs/Vehicles/Example Rover.et",
+    "target_position": "<east>,<height>,<north>"
   }],
   "narrative_broadcast": "",
   "weather_command": "",
@@ -93,7 +110,9 @@ Replace the example resource name and position with ones from your match. Core c
 
 ## Verify the connection
 
-Start the listener in no-op mode (or use `LLM_PROVIDER=disabled` with the included middleware), then start the game server. Check its log for the expected Workshop versions and scenario, and check the listener for an authenticated `POST /api/game-master` returning HTTP `200`. A successful `GET /health` does not verify the addon connection. Before enabling model calls for players, join privately and verify that a returned command appears in-game.
+Start the listener in no-op mode (or use `LLM_PROVIDER=disabled` with the included middleware), then start the game server. Check its log for the expected Workshop versions and scenario, and check the listener for an authenticated `POST /api/game-master` returning HTTP `200`. A successful `GET /health` does not verify the addon connection. Before enabling model calls for players, join privately and verify that a returned command appears in-game. With the model disabled, the included middleware still starts AI War Everon supply runs by rules once a player deploys. Set `GODMODE_SIDE_OPERATION_RULES=off` for a check that must not start any. [Everon side operations](OPERATIONS.md#everon-side-operations)
+
+For a readiness-only link check, start with `observe` and verify the fresh full report, census, and echoed Observe policy in **Readiness**. This is not a placement or real-client test. [Local qualification](DEVELOPMENT.md#qualify-opening-readiness-locally)
 
 ### Faster pickup for ready commands
 

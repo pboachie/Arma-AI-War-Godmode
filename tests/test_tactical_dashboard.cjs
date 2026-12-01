@@ -1,5 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {test} = require("node:test");
 const {
   WORLD,
@@ -9,6 +11,8 @@ const {
   filterTracks,
   clusterTracks,
   objectivesFrom,
+  sideOperationText,
+  fleetStatusLines,
   activityFrom,
   executionSummaryFrom,
   terrainConfigFor,
@@ -166,6 +170,28 @@ test("formats readable objectives, execution evidence, and distinguishes queued 
   assert.deepEqual(evidence.tactics, [{command: "move", issued: 4, successful: 3, failed: 1}]);
 });
 
+test("names the running side operation, or why none is running and who decides", () => {
+  const routes = [{route_id: "sawmill_resupply", pickup_name: "Sawmill Roadside Cache", delivery_name: "Sawmill Yard Drop"}];
+  const idle = (status, extra = {}) => sideOperationText({side_operations: {routes}},
+    {side_operations: {rules: true, model: "disabled", next_decision_in_s: 0, ...extra, state: status}});
+  assert.equal(sideOperationText({side_operations: {routes, active: {route_id: "sawmill_resupply", kind: "supply_run",
+    status: "picked_up"}}}, {side_operations: {state: "picked_up"}}),
+  "supply run · picked up · Sawmill Roadside Cache → Sawmill Yard Drop");
+  assert.equal(idle("waiting_for_players"),
+    "Side operations idle · waiting for a deployed player on a route faction · rules decide");
+  assert.equal(idle("resting", {next_decision_in_s: 45}), "Side operations idle · next decision in 45s · rules decide");
+  assert.equal(idle("deciding", {model: "available"}),
+    "Side operations idle · choosing the next operation · model decides, rules fall back");
+  assert.equal(idle("not_permitted", {rules: false}),
+    "Side operations idle · not permitted: no connected player, Director in control, or no decision source · no decision source");
+  assert.match(idle("routes_not_allowed"), /GODMODE_SIDE_OPERATION_ROUTES/);
+  // Scenarios without authored routes, older middleware, and unknown states stay quiet.
+  for (const health of [null, {}, {side_operations: {state: "unavailable"}}, {side_operations: {state: "<b>new</b>"}},
+    {side_operations: {state: "constructor"}}]) {
+    assert.equal(sideOperationText({}, health), "");
+  }
+});
+
 test("resolves terrain per selected game and enforces strict client dashboard path allowlist", () => {
   const everon = terrainConfigFor({terrain: {id: "everon", name: "Everon", size_m: 12800, basemap: "everon", grid_step_m: 1000}});
   assert.equal(everon.basemap, "everon");
@@ -196,11 +222,29 @@ test("resolves terrain per selected game and enforces strict client dashboard pa
   assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/chat"), true);
   assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/reset"), true);
   assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/maps"), true);
-  for (const view of ["content", "secrets", "intel"]) {
-    assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/field/" + view), true);
+  for (const view of ["content", "secrets", "intel", "director", "opening"]) {
+    assert.equal(isAllowedDashboardPath("GET", "/api/dashboard/games/arland/field/" + view), true, view);
   }
-  for (const action of ["drafts", "action", "suggest", "orders"]) {
-    assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/field/" + action), true);
+  for (const action of ["drafts", "action", "suggest", "orders", "director-action", "placeables-search",
+    "placeables-place", "opening_action"]) {
+    assert.equal(isAllowedDashboardPath("POST", "/api/dashboard/games/arland/field/" + action), true, action);
+  }
+  // The Readiness aliases: the read is GET only, the write is POST only, and near misses are refused.
+  for (const [method, badPath] of [
+    ["GET", "/api/dashboard/games/arland/field/opening_action"],
+    ["POST", "/api/dashboard/games/arland/field/opening"],
+    ["GET", "/api/dashboard/games/arland/field/opening-action"],
+    ["POST", "/api/dashboard/games/arland/field/opening-action"],
+    ["POST", "/api/dashboard/games/arland/field/opening_actions"],
+    ["POST", "/api/dashboard/games/arland/field/Opening_action"],
+    ["POST", "/api/dashboard/games/arland/field/_opening_action"],
+    ["POST", "/api/dashboard/games/arland/field/opening_action/x"],
+    ["GET", "/api/dashboard/games/arland/field/readiness"],
+    ["GET", "/api/dashboard/games/Arland/field/opening"],
+    ["GET", "/api/dashboard/games/arland/field/opening?game=everon"],
+    ["DELETE", "/api/dashboard/games/arland/field/opening"],
+  ]) {
+    assert.equal(isAllowedDashboardPath(method, badPath), false, `${method} ${badPath}`);
   }
 
   for (const [method, badPath] of [
@@ -241,4 +285,199 @@ test("custom Core read-only intel uses its own selected game, live session and t
   assert.deepEqual(scopedNativeAI(intel, scope, "everon", 1000), []);
   assert.deepEqual(scopedNativeAI(intel, scope, "everon", 1, true), []);
   assert.equal(buildTracks({}, 12800, tracks)[0].group, "");
+});
+
+test("fleet cards say whether the Director is live, not only what it is set to", () => {
+  const line = (summary, key) => fleetStatusLines(summary).find(row => row.key === key);
+  // Everon and Relay Rush: Auto is set, but no Director runtime is live there.
+  for (const connection of ["none", "stale"]) {
+    assert.deepEqual(line({director_status: {mode: "auto", live: false, connection}}, "director"),
+      {key: "director", text: "Director: Set to Auto, not live", state: "stale"});
+  }
+  // Arland with a live Director runtime.
+  assert.deepEqual(line({director_status: {mode: "auto", live: true, connection: "live"}}, "director"),
+    {key: "director", text: "Director: Auto, live", state: "live"});
+  assert.deepEqual(line({director_status: {mode: "observe", live: true, connection: "live"}}, "director"),
+    {key: "director", text: "Director: Observe, live", state: "live"});
+  assert.deepEqual(line({director_status: {mode: "off", live: true, connection: "live"}}, "director"),
+    {key: "director", text: "Director: Off", state: "off"});
+  // A sanitized unknown or missing mode never reads as a mode; a truthy non-boolean is not live.
+  for (const mode of ["unknown", null, "constructor", "toString"]) {
+    assert.deepEqual(line({director_status: {mode, live: true}}, "director"),
+      {key: "director", text: "Director: Mode unavailable", state: "waiting"});
+  }
+  assert.equal(line({director_status: {mode: "auto", live: "true"}}, "director").text, "Director: Set to Auto, not live");
+  // An older peer sends none of the three objects: the card shows no line, never a guess.
+  for (const summary of [null, undefined, {}, {director_status: null, opening_status: null, starter_status: null},
+    {director_status: [], opening_status: "ready", starter_status: 3}]) {
+    assert.deepEqual(fleetStatusLines(summary), []);
+  }
+});
+
+test("fleet cards show the game's readiness echo and the Arland starter from the sanitized health objects", () => {
+  const ready = {mode: "maintain", mode_source: "env", keeper: "maintain", state: "ready", phase: "empty",
+    posts_ready: 3, posts_planned: 3, posts_bleeding: 0, plan_revision: 4, draw: "base_hqnorth",
+    ledger_total: 8, ledger_limit: 64, core_build: "1.0.15", atlas: "ok"};
+  assert.deepEqual(fleetStatusLines({opening_status: ready}), [{key: "opening", state: "live",
+    text: "Readiness: Ready · Maintain in force · 3/3 posts ready · AI 8/64 · Core 1.0.15"}]);
+  assert.deepEqual(fleetStatusLines({opening_status: {...ready, state: "degraded", posts_ready: 2, posts_bleeding: 1}}),
+    [{key: "opening", state: "offline",
+      text: "Readiness: Degraded · Maintain in force · 2/3 posts ready · 1 bleeding · AI 8/64 · Core 1.0.15"}]);
+  // Not negotiated: the setting is named as a setting, never as what the game runs.
+  assert.deepEqual(fleetStatusLines({opening_status: {mode: "maintain", mode_source: "dashboard", keeper: null,
+    state: "unsupported", phase: null, posts_ready: null, posts_planned: null, posts_bleeding: null,
+    plan_revision: null, draw: "", ledger_total: null, ledger_limit: null, core_build: null, atlas: "missing"}}),
+  [{key: "opening", state: "waiting",
+    text: "Readiness: Not supported by this Core · Set to Maintain, not echoed · atlas missing"}]);
+  assert.deepEqual(fleetStatusLines({opening_status: {...ready, mode: "off", keeper: "none", state: "off"}}),
+    [{key: "opening", state: "off", text: "Readiness: Off · 3/3 posts ready · AI 8/64 · Core 1.0.15"}]);
+  for (const state of ["stale", "off", "unsupported", "unknown"]) {
+    const [line] = fleetStatusLines({opening_status: {...ready, state}});
+    assert.match(line.text, /Last echo: Maintain/);
+    assert.doesNotMatch(line.text, /in force/);
+  }
+  assert.equal(fleetStatusLines({opening_status: {state: "unknown"}})[0].text, "Readiness: Unknown state");
+  assert.equal(fleetStatusLines({opening_status: {core_build: "1.0.15<b>"}})[0].text, "Readiness: State not reported");
+  // The starter: Arland's hold, by site id and age; malformed fields are dropped.
+  assert.deepEqual(fleetStatusLines({starter_status: {state: "active", site: "base_moss_hill", age_s: 754, ops_used: 3}}),
+    [{key: "starter", state: "live", text: "Starter: Active · base_moss_hill · age 12m 34s · 3 operations"}]);
+  assert.deepEqual(fleetStatusLines({starter_status: {state: "off", site: "", age_s: -1, ops_used: 0}}),
+    [{key: "starter", state: "off", text: "Starter: Off"}]);
+  assert.equal(fleetStatusLines({starter_status: {state: "issued", site: "<x>", age_s: 1.5, ops_used: -2}})[0].text,
+    "Starter: Issued, not active yet");
+  // Order on the card: Director, Readiness, Starter.
+  assert.deepEqual(fleetStatusLines({starter_status: {state: "done"}, opening_status: ready,
+    director_status: {mode: "auto", live: false}}).map(row => row.key), ["director", "opening", "starter"]);
+  // Nothing player-derived can reach a fleet line: unknown keys are ignored.
+  const text = JSON.stringify(fleetStatusLines({director_status: {mode: "auto", live: true, player_name: "<test player>"},
+    opening_status: {...ready, player_id: 7, positions: [[1, 2, 3]]}}));
+  assert.doesNotMatch(text, /test player|player_id|positions/);
+});
+
+// The served page, assembled the way server.py does it (each marker replaced once by its fragment), parsed
+// into an element tree. Script and style bodies are left out; only the document structure is checked.
+const middlewareFile = name => fs.readFileSync(path.join(__dirname, "..", "middleware", name), "utf8");
+const SHELL_FRAGMENTS = [
+  ["<!-- GODMODE_TACTICAL_MAP_CONTROLS -->", "tactical-map.html"],
+  ["<!-- GODMODE_DASHBOARD_AUTHOR_PANEL -->", "dashboard-author.html"],
+  ["<!-- GODMODE_DASHBOARD_DIRECTOR_PANEL -->", "dashboard-director.html"],
+  ["<!-- GODMODE_DASHBOARD_PLACEABLES_PANEL -->", "dashboard-placeables.html"],
+  ["<!-- GODMODE_DASHBOARD_OPENING_PANEL -->", "dashboard-opening.html"],
+];
+const SHELL_CSS = ["/* GODMODE_TACTICAL_MAP_CSS */", "/* GODMODE_DASHBOARD_AUTHOR_CSS */",
+  "/* GODMODE_DASHBOARD_PLACEABLES_CSS */", "/* GODMODE_DASHBOARD_OPENING_CSS */"];
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+
+function assembledShell() {
+  let html = middlewareFile("dashboard.html");
+  for (const [marker, name] of SHELL_FRAGMENTS) html = html.replace(marker, () => middlewareFile(name));
+  return html;
+}
+
+function elementTree(html) {
+  const body = html.replace(/<!--[\s\S]*?-->/g, "").replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/g, "");
+  const root = {tag: "#root", attrs: {}, parent: null, children: []};
+  let current = root;
+  const tagPattern = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^\s=>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/g;
+  for (const [, closing, rawTag, rawAttrs, selfClosing] of body.matchAll(tagPattern)) {
+    const tag = rawTag.toLowerCase();
+    if (closing) {
+      let open = current;
+      while (open !== root && open.tag !== tag) open = open.parent;
+      assert.notEqual(open, root, "unbalanced </" + tag + ">");
+      current = open.parent;
+      continue;
+    }
+    const attrs = {};
+    for (const [, name, , double, single, bare] of rawAttrs.matchAll(/([^\s=>/]+)(\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+      attrs[name.toLowerCase()] = double ?? single ?? bare ?? "";
+    }
+    const element = {tag, attrs, parent: current, children: []};
+    current.children.push(element);
+    if (!selfClosing && !VOID_TAGS.has(tag)) current = element;
+  }
+  assert.equal(current, root, "unclosed <" + current.tag + ">");
+  const all = [];
+  const walk = element => { for (const child of element.children) { all.push(child); walk(child); } };
+  walk(root);
+  return all;
+}
+
+test("every side pane is a direct child of the side column, the Assets pane included", () => {
+  const html = assembledShell();
+  for (const [marker] of SHELL_FRAGMENTS) assert.equal(html.includes(marker), false, marker);
+  const shell = middlewareFile("dashboard.html");
+  for (const [marker] of SHELL_FRAGMENTS) assert.equal(shell.split(marker).length, 2, "one " + marker);
+  for (const marker of SHELL_CSS) assert.equal(shell.split(marker).length, 2, "one " + marker);
+  const elements = elementTree(html);
+  const ids = elements.map(element => element.attrs.id).filter(Boolean);
+  assert.equal(new Set(ids).size, ids.length, "ids are unique across the assembled page: "
+    + ids.filter((id, index) => ids.indexOf(id) !== index).join(", "));
+  const byId = id => elements.find(element => element.attrs.id === id);
+  // A view-* pane is a top-level pane; a fragment may reuse the class inside its own pane (director-live).
+  const panes = elements.filter(element => /(^|\s)side-pane(\s|$)/.test(element.attrs.class || "")
+    && /^view-/.test(element.attrs.id || ""));
+  assert.deepEqual(panes.map(pane => pane.attrs.id).sort(), ["view-assets", "view-author", "view-chat", "view-controls",
+    "view-director", "view-fleet", "view-opening", "view-operations", "view-situation"]);
+  for (const pane of panes) {
+    assert.equal(pane.parent.attrs.id, "side-column", pane.attrs.id + " must not be nested in another pane");
+    assert.ok(pane.attrs.id === "view-situation" || "hidden" in pane.attrs, pane.attrs.id + " starts hidden");
+  }
+  const paneOf = id => {
+    let parent = byId(id).parent;
+    while (parent && !/^view-/.test(parent.attrs.id || "")) parent = parent.parent;
+    return parent?.attrs.id;
+  };
+  // The Assets controls live in the Assets pane, not in the Author pane; the Readiness fragment fills its own pane.
+  assert.equal(paneOf("asset-submit"), "view-assets");
+  assert.equal(paneOf("asset-results"), "view-assets");
+  assert.equal(paneOf("opening-pill"), "view-opening");
+  assert.equal(paneOf("opening-log"), "view-opening");
+  assert.equal(paneOf("director-current-mode"), "view-director");
+});
+
+test("the Readiness tab, phone button, map layer and layer toggle are wired to the pane", () => {
+  const elements = elementTree(assembledShell());
+  const byId = id => elements.find(element => element.attrs.id === id);
+  const side = elements.filter(element => "data-side-view" in element.attrs);
+  const mobile = elements.filter(element => "data-mobile-view" in element.attrs);
+  assert.deepEqual(side.map(button => button.attrs["data-side-view"]),
+    ["situation", "operations", "author", "assets", "director", "opening", "controls", "chat", "fleet"]);
+  assert.deepEqual(mobile.map(button => button.attrs["data-mobile-view"]),
+    ["map", "fleet", "situation", "operations", "author", "assets", "director", "opening", "controls"]);
+  for (const button of [...side, ...mobile]) {
+    for (const id of button.attrs["aria-controls"].split(/\s+/)) assert.ok(byId(id), button.attrs["aria-controls"]);
+  }
+  const readiness = side.find(button => button.attrs["data-side-view"] === "opening");
+  assert.equal(readiness.attrs["aria-controls"], "view-opening");
+  assert.equal(mobile.find(button => button.attrs["data-mobile-view"] === "opening").attrs["aria-controls"], "view-opening");
+  // The opening layer sits above player headings and below Director rings, Author zones and the markers.
+  const svgLayers = byId("battle-map").children.filter(element => element.tag === "g").map(element => element.attrs.id);
+  assert.deepEqual(svgLayers, ["grid-layer", "place-layer", "density-layer", "trail-layer", "heading-layer", "opening-layer",
+    "director-layer", "author-layer", "tactical-overlay", "marker-layer"]);
+  assert.equal(byId("opening-layer").attrs["pointer-events"], "none");
+  assert.equal(byId("opening-layer").attrs["aria-hidden"], "true");
+  assert.equal(byId("show-opening").attrs.type, "checkbox");
+  assert.equal("checked" in byId("show-opening").attrs, false, "the Readiness layer starts off");
+  assert.equal(byId("show-opening").parent.parent.attrs.class, "layer-list");
+  // Nine phone buttons in two rows of five; the page reserves room for both rows.
+  const shell = middlewareFile("dashboard.html");
+  assert.match(shell, /nav\.mobile-nav \{\s*display: grid; grid-template-columns: repeat\(5, minmax\(0, 1fr\)\)/);
+  const reserve = Number(/main\.wrap \{[^}]*padding-bottom: calc\((\d+)px \+ env\(safe-area-inset-bottom\)\)/.exec(shell)[1]);
+  assert.ok(reserve >= 2 * 46 + 3 + 5 + 6 + 1, "bottom padding " + reserve + " px covers two rows of the phone navigation");
+});
+
+test("the host knows every pane, layer and toggle it drives, and serves no forbidden construct", () => {
+  const host = middlewareFile("dashboard.js");
+  const ids = new Set(elementTree(assembledShell()).map(element => element.attrs.id).filter(Boolean));
+  for (const [, id] of host.matchAll(/byId\("([^"]+)"\)/g)) assert.ok(ids.has(id), "#" + id + " is missing from the page");
+  for (const id of ["view-opening", "opening-layer", "show-opening"]) assert.ok(host.includes('"' + id + '"'), id);
+  assert.match(host, /globalThis\.AIWarDashboardOpening\?\.mount\(/, "an older bundle without the module still loads");
+  for (const name of ["dashboard.html", "dashboard.js", "tactical-map.js", "dashboard-placeables.js"]) {
+    const text = middlewareFile(name);
+    for (const token of ["innerHTML", "outerHTML", "insertAdjacentHTML", "localStorage", "sessionStorage", "EventSource",
+      "<link", "<script src=", "XMLHttpRequest", 'setAttribute("style"']) {
+      assert.equal(text.includes(token), false, name + " contains " + token);
+    }
+  }
 });

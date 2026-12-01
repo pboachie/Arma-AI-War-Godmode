@@ -78,6 +78,7 @@ middleware/replays/
 middleware/logs/
 middleware/campaign_state.json
 middleware/campaign_state.json.tmp
+middleware/opening_state/
 .godmode-state-*
 middleware/guidList.txt
 middleware/logs.txt

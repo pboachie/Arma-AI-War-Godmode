@@ -7,6 +7,45 @@
     queued: "Queued", delivered: "Sent to game", placed: "Placed", rejected: "Rejected",
     expired: "Expired", unconfirmed: "Not confirmed",
   });
+  const STALE_AFTER = 75;
+  // The Readiness read model (GET /api/dashboard/opening). Its runtime is the game's last core_runtime report,
+  // which carries the AI budget ledger. Read at most every 10 s, only while an AI asset is selected.
+  const BUDGET_FIELD = "opening";
+  const BUDGET_EVERY_MS = 10000;
+  // Soldiers a placement adds at the least. The catalog carries no head count, so a squad counts as one: the
+  // check can tell that the line is already reached, never promise room for a whole squad. Vehicles are placed
+  // empty and objects are not AI, so the AI budget never pauses them.
+  const AI_HEADS = Object.freeze({unit: 1, squad: 1});
+  const plain = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const soldiers = value => Number.isSafeInteger(value) && value >= 0 && value <= 4096 ? value : null;
+
+  // The Place in game pre-check (DESIGN 5.3 and 5.6): a placement is inside the game's placement line while
+  // max(active, total) + reserved + heads <= line_other. It fails open: without a fresh, full report that
+  // advertises the ledger (an older Core or middleware, a stale or unreachable game, a malformed number) the
+  // button behaves as it did before this check. Either way the game still decides.
+  function placementBudget(runtime, kind, {age = null, offline = false, fetchedAge = 0, reportAge = null} = {}) {
+    const open = {blocked: false, text: ""};
+    const heads = Object.hasOwn(AI_HEADS, kind) ? AI_HEADS[kind] : 0;
+    if (!heads || offline || !Number.isFinite(age) || age < 0 || age >= STALE_AFTER
+        || !Number.isFinite(fetchedAge) || fetchedAge < 0 || fetchedAge >= STALE_AFTER) return open;
+    if (!plain(runtime) || (Object.hasOwn(runtime, "version") && runtime.version !== 1)
+        || runtime.stage !== "full" || !Array.isArray(runtime.capabilities)
+        || !runtime.capabilities.includes("ledger") || !plain(runtime.ledger)) return open;
+    const ledger = runtime.ledger;
+    const censusAge = Object.hasOwn(ledger, "census_age_s") ? soldiers(ledger.census_age_s) : 0;
+    if (censusAge === null || (reportAge !== null && (!Number.isFinite(reportAge) || reportAge < 0))
+        || censusAge + Math.max(age, (reportAge ?? 0) + fetchedAge) >= STALE_AFTER) return open;
+    const active = soldiers(ledger.active), total = soldiers(ledger.total);
+    const reserved = soldiers(ledger.reserved), line = soldiers(ledger.line_other);
+    if (active === null || total === null || reserved === null || line === null) return open;
+    const used = Math.max(active, total) + reserved;
+    if (used + heads > line) {
+      return {blocked: true, text: "Paused: the game reports " + used + " AI soldiers against its placement line of "
+        + line + ", so more AI would cross it. The game still decides; refresh once the budget has room."};
+    }
+    return {blocked: false, text: "AI budget: " + used + " of " + line
+      + " soldiers before the placement line. The game still decides."};
+  }
 
   function within(bounds, x, z) {
     return Array.isArray(bounds) && bounds.length === 4 && Number.isFinite(x) && Number.isFinite(z)
@@ -31,11 +70,57 @@
       status: byId("asset-status"), history: byId("asset-history"), marker: byId("asset-placement-marker"),
     };
     let snapshot = null, selected = null, drag = null;
-    let visible = false, game = "", offset = 0, token = 0, timer, searchTimer, placing = false, listKey = "";
+    let visible = false, configured = false, game = "", offset = 0, token = 0, timer, searchTimer, placing, listKey = "";
+    let budget = null, budgetToken = 0, budgetAt = -Infinity, budgetLoading = false, budgetUnsupported = false;
     const note = (text, error = false) => {
       ui.status.textContent = text;
       ui.status.dataset.error = String(error);
     };
+    function budgetCheck() {
+      if (!selected || !budget || !eligible()) return {blocked: false, text: ""};
+      const state = getState();
+      return placementBudget(budget.runtime, selected.kind, {age: state.age, offline: state.offline,
+        reportAge: budget.reportAge, fetchedAge: (performance.now() - budget.receipt) / 1000});
+    }
+    async function refreshBudget() {
+      const state = getState();
+      if (!eligible() || !selected
+          || !Object.hasOwn(AI_HEADS, selected.kind) || budgetUnsupported || budgetLoading
+          || performance.now() - budgetAt < BUDGET_EVERY_MS) return;
+      const attempt = ++budgetToken, current = game, {instance, map_id} = snapshot;
+      budgetLoading = true;
+      budgetAt = performance.now();
+      let runtime = null, reportAge = null, unsupported = false;
+      try {
+        const view = await request(BUDGET_FIELD);
+        if (plain(view)) {
+          // An explicit null means the latest report has no runtime. Only use the alias if the key is absent.
+          runtime = Object.hasOwn(view, "runtime") ? view.runtime : view.core_runtime;
+          reportAge = view.report_age_s ?? null;
+        }
+      } catch (error) {
+        // An older middleware or hub has no Readiness view: stop asking until the pane or the game changes.
+        unsupported = /\bHTTP 404\b|Unknown field view|Request not permitted/.test(String(error?.message || ""));
+      }
+      if (attempt !== budgetToken || current !== game || current !== getState().gameId
+          || instance !== snapshot?.instance || map_id !== snapshot?.map_id) return;
+      budgetLoading = false;
+      if (!eligible()) return;
+      budgetUnsupported = unsupported;
+      // Capture the age from this read, not a later snapshot that cannot make an old ledger newer.
+      // Older views may omit report_age_s. In that case use the host age from when the read began.
+      const receipt = performance.now();
+      budget = plain(runtime) && (!map_id || runtime.terrain_id === map_id)
+        ? {runtime, receipt, reportAge: reportAge ?? (Number.isFinite(state.age) ? state.age + (receipt - budgetAt) / 1000 : Infinity)}
+        : null;
+      updateForm();
+    }
+    function clearBudget() {
+      budgetToken++;
+      budget = null;
+      budgetAt = -Infinity;
+      budgetLoading = budgetUnsupported = false;
+    }
     function eligible() {
       const state = getState();
       return state.visible && state.configured && state.gameId === game && snapshot?.state === "ready"
@@ -59,10 +144,13 @@
     function updateForm() {
       ui.form.hidden = !selected;
       ui.heading.textContent = selected ? selected.name : "Placement preview";
-      ui.mapHelp.textContent = canMap() ? "Pick a point on the map or enter coordinates below."
-        : "No calibrated map for this game and view. Enter coordinates from the game.";
+      const check = budgetCheck();
+      ui.mapHelp.textContent = [canMap() ? "Pick a point on the map or enter coordinates below."
+        : "No calibrated map for this game and view. Enter coordinates from the game.", check.text].filter(Boolean).join(" ");
       const p = point();
-      ui.submit.disabled = !selected || placing || !eligible() || !within(snapshot?.bounds, p.x, p.z);
+      // The pre-check only greys the button out when the game's own ledger says the placement line is reached.
+      ui.submit.disabled = !selected || placing || !eligible() || !within(snapshot?.bounds, p.x, p.z) || check.blocked;
+      ui.submit.title = check.blocked ? check.text : "";
       svg.classList.toggle("asset-armed", Boolean(selected && canMap()));
       for (const row of ui.list.querySelectorAll("[data-asset-id]")) {
         row.setAttribute("aria-pressed", String(String(selected?.asset_id) === row.dataset.assetId));
@@ -84,11 +172,12 @@
       clearTimeout(timer);
       clearTimeout(searchTimer);
       game = "";
-      visible = false;
+      visible = configured = false;
       snapshot = null;
+      clearBudget();
       listKey = "";
       offset = 0;
-      placing = false;
+      placing = undefined;
       ui.list.replaceChildren();
       ui.history.replaceChildren();
       ui.summary.textContent = "Waiting for the selected game.";
@@ -110,6 +199,7 @@
       selected = item;
       note("");
       updateForm();
+      void refreshBudget();
       return true;
     }
     function setMapPoint(p) {
@@ -186,15 +276,17 @@
       updateForm();
     }
     async function refresh() {
-      if (!getState().visible || !getState().configured || !game) return;
+      if (!getState().visible || !getState().configured || !game || getState().gameId !== game) return;
       clearTimeout(timer);
       const attempt = ++token;
       const current = game;
       try {
         const result = await request("placeables-search", "POST", {query: ui.query.value, kind: ui.kind.value, offset});
-        if (attempt !== token || current !== getState().gameId || !getState().visible) return;
+        if (attempt !== token || current !== getState().gameId || !getState().visible || !getState().configured) return;
         if (!result || !Array.isArray(result.items) || !Array.isArray(result.placements)) throw new Error("Catalog response was incomplete.");
-        if (snapshot && snapshot.instance !== result.instance) {
+        if (snapshot && (snapshot.instance !== result.instance || snapshot.map_id !== result.map_id)) {
+          clearBudget();
+          placing = undefined;
           clearPlacement();
           offset = 0;
           note("The game changed. Choose an asset from the new catalog.");
@@ -206,11 +298,14 @@
         }
         snapshot = result;
         render();
+        void refreshBudget();
         timer = setTimeout(refresh, result.state !== "ready" || result.placements.some(job =>
           job.status === "queued" || job.status === "delivered") ? 1700 : 5000);
       } catch (error) {
-        if (attempt !== token || current !== getState().gameId || !getState().visible) return;
+        if (attempt !== token || current !== getState().gameId || !getState().visible || !getState().configured) return;
         snapshot = null;
+        clearBudget();
+        placing = undefined;
         clearPlacement();
         ui.summary.textContent = "Asset library unavailable for this game.";
         ui.list.replaceChildren();
@@ -224,11 +319,12 @@
     }
     function sync() {
       const state = getState();
-      if (state.gameId !== game || state.visible !== visible) {
+      if (state.gameId !== game || state.visible !== visible || Boolean(state.configured) !== configured) {
         reset();
         game = state.gameId;
         visible = state.visible;
-        if (visible) void refresh();
+        configured = Boolean(state.configured);
+        if (visible && configured) void refresh();
       } else if (visible) {
         updateForm();
       }
@@ -266,10 +362,14 @@
       event.preventDefault();
       const p = point(), yaw = Number(ui.yaw.value);
       if (!selected || placing || !eligible() || !within(snapshot.bounds, p.x, p.z)
-          || !Number.isFinite(yaw) || yaw < 0 || yaw >= 360) return;
+          || !Number.isFinite(yaw) || yaw < 0 || yaw >= 360 || budgetCheck().blocked) return;
       const target = game, instance = snapshot.instance, item = selected;
-      const current = () => game === target && getState().gameId === target && snapshot?.instance === instance;
-      placing = true;
+      const run = placing = {};
+      const current = () => {
+        const state = getState();
+        return placing === run && game === target && state.gameId === target && state.visible
+          && state.configured && snapshot?.instance === instance;
+      };
       updateForm();
       try {
         const result = await request("placeables-place", "POST", {instance, asset_id: item.asset_id, ...p, yaw});
@@ -282,7 +382,7 @@
         if (current()) note(error.message, true);
       } finally {
         if (current()) {
-          placing = false;
+          placing = undefined;
           updateForm();
         }
       }
@@ -296,7 +396,7 @@
     return {sync, reset, draw, pick: setMapPoint, refresh};
   }
 
-  const api = Object.freeze({mount, within, sameTerrain});
+  const api = Object.freeze({mount, within, sameTerrain, placementBudget});
   if (typeof module === "object" && module.exports) module.exports = api;
   else globalThis.AIWarPlacementLibrary = api;
 })();

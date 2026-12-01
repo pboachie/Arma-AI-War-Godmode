@@ -6,6 +6,14 @@ This repository supplies the self-hostable FastAPI middleware, dashboard, and de
 
 [See the dashboard walkthrough, mobile controls, and animated objective demo](docs/DASHBOARD.md).
 
+## Opening readiness preview
+
+![Everon Readiness showing the Full policy and confirmed opening posts](docs/media/ready-everon.png)
+
+The Readiness pane shows the policy the game actually applied, the guards it reports fit for duty, and the AI budget. These dashboard previews use staffing totals from empty PvE qualification runs. They do not show an active public match or confirm player-cleared behavior.
+
+[Everon post and budget detail](docs/media/ready-detail.png) · [Relay Rush standby](docs/media/ready-relay.png) · [Arland opening](docs/media/ready-arland.png) · [Mobile Readiness](docs/media/ready-mobile.png) · [Media credits](docs/media/ATTRIBUTION.md)
+
 ## Start the middleware on a Linux VPS
 
 You need Bash, curl, and a local [Docker Engine](https://docs.docker.com/engine/install/) (28 or newer for loopback publishing) with a [Compose v2 plugin](https://docs.docker.com/compose/install/linux/) that supports `up --wait-timeout`. Connect to Docker over a local Unix socket with an account already authorized to use it. Docker daemon access is privileged.
@@ -49,13 +57,15 @@ Pick a server in **Fleet** to see its reports, tactical map, AI decisions, chat,
 
 Use **Author** on the same page to place and manage Dynamic World hold zones or hidden discoveries. Live placement needs a compatible match. Map orders and authoring do not require a model. Bookmarks under `/dashboard/field-intelligence` open the same dashboard and preserve the selected game.
 
+Pair Core 1.0.15 with the opening-readiness middleware release and open **Readiness** for the selected game. Check the reported draw, post staffing and AI budget, and tell a saved mode or proposed plan from what the game confirms. The keeper and planner work with the model disabled. [Readiness walkthrough](docs/DASHBOARD.md#check-that-a-server-is-ready-for-players)
+
 When managing multiple isolated Arma servers, configure `GODMODE_GAMES_FILE` (or `GODMODE_GAMES_JSON`) on the
 hub middleware to switch servers, inspect fleet health, view Everon satellite or Arland relief maps, and issue per-game broadcast, weather, and time controls. Other terrains can use a metric grid. [Dashboard walkthrough](docs/DASHBOARD.md) · [Fleet configuration](docs/OPERATIONS.md#multi-server-fleet-mode)
 
 ## Play a match with the addon
 
 1. Install the Arma Reforger dedicated server separately using SteamCMD. Generate a private server config and verify the vanilla server before adding the mod. [Dedicated-server setup](docs/SERVER_SETUP.md)
-2. Pin Core 1.0.11 and choose stock Conflict, the Everon 1.2.0 scenario, or Relay Rush 1.0.0. Set the game key and middleware URL in the dedicated server profile. [Exact Workshop pins and bridge setup](docs/ADDON_SETUP.md) · [Relay Rush rules and hosting](docs/RELAY_RUSH.md)
+2. Choose stock Conflict, the Everon 1.2.0 scenario, or Relay Rush 1.0.0. Pin Core 1.0.15 for opening readiness and verify the startup report before arming the keeper. Set the game key and middleware URL in the dedicated server profile. [Exact pins and bridge setup](docs/ADDON_SETUP.md) · [Relay Rush rules and hosting](docs/RELAY_RUSH.md)
 3. Once you are ready for model calls, set `LLM_PROVIDER` and the matching provider credential in `middleware/.env`, then recreate the middleware container. This may send in-game state to your configured provider and incur charges. [Provider setup and verification](docs/SERVER_SETUP.md#enable-a-provider)
 
 For updates, backups, rollback, or troubleshooting, see the [operator runbook](docs/OPERATIONS.md). For credential boundaries and private vulnerability reporting, see [Security](SECURITY.md). For tests and dependency maintenance, see the [development guide](docs/DEVELOPMENT.md).

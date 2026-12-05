@@ -1,0 +1,50 @@
+[
+  {
+    "version": 1,
+    "sampled_at": 1800000000,
+    "report_age_s": null,
+    "requested": "observe",
+    "applied": null,
+    "staffed_posts": null,
+    "placement_budget": null
+  },
+  {
+    "version": 1,
+    "sampled_at": 1800000015,
+    "report_age_s": 2,
+    "requested": "observe",
+    "applied": "observe",
+    "staffed_posts": 0,
+    "placement_budget": {
+      "used": 14,
+      "placement_line": 32,
+      "remaining": 18
+    }
+  },
+  {
+    "version": 1,
+    "sampled_at": 1800000030,
+    "report_age_s": 2,
+    "requested": "full",
+    "applied": "observe",
+    "staffed_posts": 0,
+    "placement_budget": {
+      "used": 14,
+      "placement_line": 32,
+      "remaining": 18
+    }
+  },
+  {
+    "version": 1,
+    "sampled_at": 1800000045,
+    "report_age_s": 2,
+    "requested": "full",
+    "applied": "full",
+    "staffed_posts": 1,
+    "placement_budget": {
+      "used": 14,
+      "placement_line": 32,
+      "remaining": 18
+    }
+  }
+]

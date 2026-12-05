@@ -22,6 +22,7 @@ INSTALLER_TEMPLATE = "scripts/bootstrap-release.sh"
 VPS_FILES = (
     "LICENSE",
     "compose.yml",
+    "docs/examples/readiness-observer.json",
     "docs/media/ATTRIBUTION.md",
     "docs/media/author-arland.gif",
     "docs/media/field-intelligence-everon.jpg",
@@ -91,6 +92,7 @@ VPS_FILES = (
     "scripts/evaluate_match_director.py",
     "scripts/evaluate_opening_policy.py",
     "scripts/observe_match_director.py",
+    "scripts/observe_opening.py",
 )
 
 

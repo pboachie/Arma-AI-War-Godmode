@@ -267,3 +267,19 @@ Keep offline tests, package checks, browser behavior, Mode S engine
 qualification, and real-client confirmation separate. None establishes
 publication, deployment, or how real players experienced the opening.
 [Development checks and local qualification](DEVELOPMENT.md#qualify-opening-readiness-locally)
+
+### Independent observers
+
+Run `python3 scripts/observe_opening.py --port 8080` on the operator host with
+its admin key in GODMODE_API_KEY. The helper prints one allowlisted sample.
+For outbound delivery, set OBSERVER_URL to the listener's private HTTPS
+receiver and OBSERVER_TOKEN to a separate, per-game bearer credential.
+Schedule the command once every 15 seconds. Use one local port and receiver
+credential per game. The receiver should discard out-of-order samples and
+expire evidence when report age plus elapsed time reaches 75 seconds.
+Compare the requested mode, echoed policy, fully staffed post count, and
+placement budget. Missing evidence is null. Record the first PingPlayers
+POST status separately during the hosted session.
+
+[Four synthetic listener samples](examples/readiness-observer.json) show
+waiting, Observe, Full pending, and Full applied in sequence.
